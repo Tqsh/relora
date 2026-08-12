@@ -84,6 +84,13 @@ class EventBroker:
         self._prune_latest()
 
     def _prune_latest(self) -> None:
+        if self._latest_ttl <= 0:
+            # Zero/non-positive TTL means snapshots expire immediately. Avoid
+            # relying on clock resolution for the comparison: Windows
+            # monotonic() can return identical values across publishes in the
+            # same tick, which made the stored_at >= cutoff check miss.
+            self._latest.clear()
+            return
         cutoff = time.monotonic() - self._latest_ttl
         for topic, (stored_at, _payload) in list(self._latest.items()):
             if stored_at >= cutoff:
