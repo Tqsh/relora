@@ -1,0 +1,48 @@
+[project]
+name = "relora"
+version = "0.1.0"
+description = "A local-first, read-only Telegram workspace"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "aiosqlite>=0.20,<1",
+  "argon2-cffi>=23.1,<26",
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "pydantic-settings>=2.6,<3",
+  "python-multipart>=0.0.12,<1",
+  "sqlalchemy[asyncio]>=2.0.36,<3",
+  "telethon>=1.44,<1.45",
+  "uvicorn[standard]>=0.32,<1",
+]
+
+[project.optional-dependencies]
+ai = [
+  "fastembed>=0.5,<1",
+  "sqlite-vec==0.1.9",
+]
+dev = [
+  "asgi-lifespan>=2.1,<3",
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.24,<1",
+  "pytest-cov>=6,<7",
+]
+
+[project.scripts]
+relora = "relora.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["relora"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["relora"]

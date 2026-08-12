@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Node / Vue
+node_modules/
+frontend/dist/
+frontend/coverage/
+*.tsbuildinfo
+
+# Relora private runtime data
+.env
+.env.local
+data/
+*.session
+*.session-journal
+*.sqlite
+*.sqlite3
+*.db
+attachments/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
