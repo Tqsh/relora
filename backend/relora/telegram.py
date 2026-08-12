@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from telethon.tl.functions.contacts import GetContactsRequest
+
 
 @dataclass(slots=True)
 class GatewayStatus:
@@ -37,6 +39,31 @@ class TelegramDialog:
     unread_count: int = 0
     top_message_id: int | None = None
     last_message_at: datetime | None = None
+
+
+@dataclass(slots=True)
+class TelegramPeerInfo:
+    """A deliberately small, read-only projection of Telegram full entities."""
+
+    peer_id: int
+    kind: str
+    title: str
+    username: str | None = None
+    about: str | None = None
+    participants_count: int | None = None
+    created_at: datetime | None = None
+    broadcast: bool = False
+    megagroup: bool = False
+    gigagroup: bool = False
+    forum: bool = False
+    verified: bool = False
+    scam: bool = False
+    fake: bool = False
+    restricted: bool = False
+    bot: bool = False
+    common_chats_count: int | None = None
+    linked_peer_id: int | None = None
+    linked_title: str | None = None
 
 
 @dataclass(slots=True)
@@ -88,6 +115,7 @@ class TelegramGateway(Protocol):
     async def catch_up(self) -> None: ...
     async def list_dialogs(self, limit: int = 100) -> list[TelegramDialog]: ...
     async def list_contacts(self) -> list[dict[str, Any]]: ...
+    async def get_peer_info(self, peer_id: int) -> TelegramPeerInfo: ...
     async def hydrate(
         self,
         peer_id: int,
@@ -140,6 +168,9 @@ class OfflineTelegramGateway:
 
     async def list_contacts(self) -> list[dict[str, Any]]:
         return []
+
+    async def get_peer_info(self, peer_id: int) -> TelegramPeerInfo:
+        return await self._offline(peer_id)
 
     hydrate = remote_search = _offline
     download_attachment = _offline
@@ -334,7 +365,7 @@ class TelethonActor:
 
     async def list_contacts(self) -> list[dict[str, Any]]:
         await self._require_authorized()
-        contacts = await self._client.get_contacts()
+        result = await self._client(GetContactsRequest(hash=0))
         return [
             {
                 "id": int(contact.id),
@@ -343,8 +374,81 @@ class TelethonActor:
                 "phone": getattr(contact, "phone", None),
                 "bot": bool(getattr(contact, "bot", False)),
             }
-            for contact in contacts
+            for contact in result.users
         ]
+
+    async def get_peer_info(self, peer_id: int) -> TelegramPeerInfo:
+        """Read normalized full-entity metadata without exposing Telegram credentials."""
+
+        await self._require_authorized()
+        from telethon import functions, types, utils
+
+        entity = await self._client.get_entity(peer_id)
+        full_entity: Any | None = None
+        linked_entity: Any | None = None
+        kind = "private"
+        if isinstance(entity, types.Channel):
+            # Telethon represents supergroups with ``Channel`` too. Keep the
+            # public projection aligned with Relora's dialog taxonomy instead
+            # of reporting every megagroup as a broadcast channel.
+            kind = (
+                "group"
+                if bool(getattr(entity, "megagroup", False))
+                or bool(getattr(entity, "gigagroup", False))
+                else "channel"
+            )
+            response = await self._client(functions.channels.GetFullChannelRequest(entity))
+            full_entity = response.full_chat
+            linked_id = getattr(full_entity, "linked_chat_id", None)
+            if linked_id is not None:
+                linked_entity = next(
+                    (item for item in response.chats if getattr(item, "id", None) == linked_id),
+                    None,
+                )
+        elif isinstance(entity, types.Chat):
+            kind = "group"
+            response = await self._client(functions.messages.GetFullChatRequest(entity.id))
+            full_entity = response.full_chat
+        elif isinstance(entity, types.User):
+            response = await self._client(functions.users.GetFullUserRequest(entity))
+            full_entity = response.full_user
+
+        participant_count = getattr(full_entity, "participants_count", None)
+        if participant_count is None:
+            participant_count = getattr(entity, "participants_count", None)
+
+        linked_peer_id: int | None = None
+        if linked_entity is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                linked_peer_id = int(utils.get_peer_id(linked_entity))
+
+        return TelegramPeerInfo(
+            peer_id=int(utils.get_peer_id(entity)),
+            kind=kind,
+            title=_entity_name(entity),
+            username=getattr(entity, "username", None),
+            about=getattr(full_entity, "about", None),
+            participants_count=(
+                int(participant_count) if participant_count is not None else None
+            ),
+            created_at=_aware(getattr(entity, "date", None)),
+            broadcast=bool(getattr(entity, "broadcast", False)),
+            megagroup=bool(getattr(entity, "megagroup", False)),
+            gigagroup=bool(getattr(entity, "gigagroup", False)),
+            forum=bool(getattr(entity, "forum", False)),
+            verified=bool(getattr(entity, "verified", False)),
+            scam=bool(getattr(entity, "scam", False)),
+            fake=bool(getattr(entity, "fake", False)),
+            restricted=bool(getattr(entity, "restricted", False)),
+            bot=bool(getattr(entity, "bot", False)),
+            common_chats_count=(
+                int(getattr(full_entity, "common_chats_count"))
+                if getattr(full_entity, "common_chats_count", None) is not None
+                else None
+            ),
+            linked_peer_id=linked_peer_id,
+            linked_title=_entity_name(linked_entity) if linked_entity is not None else None,
+        )
 
     async def hydrate(
         self,
