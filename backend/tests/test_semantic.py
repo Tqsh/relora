@@ -13,7 +13,7 @@ from relora.config import Settings
 from relora.database import Database
 from relora.models import AppSetting, HistorySegment, Message, SemanticChunk
 from relora.repositories import add_history_segment, upsert_message
-from relora.schemas import SearchFilters
+from relora.schemas import MessageQueryFilters
 from relora.semantic import SemanticIndexService
 from relora.telegram import OfflineTelegramGateway, TelegramMessage
 
@@ -143,7 +143,7 @@ async def test_embedding_is_written_and_hybrid_vector_hit_maps_to_message(tmp_pa
         ranked, limitations = await semantic.hybrid_message_ids(
             session,
             "semantic-needle",
-            SearchFilters(chat_id=messages[0].chat_id),
+            MessageQueryFilters(chat_id=messages[0].chat_id),
             limit=10,
         )
         assert messages[1].id in ranked
@@ -195,7 +195,7 @@ async def test_disabled_and_failed_embedding_degrade_to_keyword_search(tmp_path)
     await disabled.rebuild_segment_by_id(segment.id)
     async with database.sessions() as session:
         ranked, limitations = await disabled.hybrid_message_ids(
-            session, "keyword", SearchFilters(chat_id=message.chat_id), limit=10
+            session, "keyword", MessageQueryFilters(chat_id=message.chat_id), limit=10
         )
         assert message.id in ranked
         assert any("disabled" in value.lower() for value in limitations)
@@ -205,7 +205,7 @@ async def test_disabled_and_failed_embedding_degrade_to_keyword_search(tmp_path)
     await failing.rebuild_segment_by_id(segment.id)
     async with database.sessions() as session:
         ranked, limitations = await failing.hybrid_message_ids(
-            session, "keyword", SearchFilters(chat_id=message.chat_id), limit=10
+            session, "keyword", MessageQueryFilters(chat_id=message.chat_id), limit=10
         )
         assert message.id in ranked
         assert any("failed" in value.lower() for value in limitations)

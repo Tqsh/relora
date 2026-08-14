@@ -25,6 +25,26 @@ class GatewayStatus:
     limitation: str | None = None
 
 
+def _parse_proxy(url: str | None) -> tuple[Any, str, int] | None:
+    """Parse RELORA_TELEGRAM_PROXY into a Telethon proxy tuple."""
+    if not url:
+        return None
+    from urllib.parse import urlparse
+
+    import socks
+
+    parsed = urlparse(url)
+    if parsed.scheme in {"socks5", "socks5h"}:
+        proxy_type = socks.SOCKS5
+    elif parsed.scheme == "socks4":
+        proxy_type = socks.SOCKS4
+    else:
+        raise ValueError(
+            f"Unsupported proxy scheme: {parsed.scheme!r}; use socks5:// or socks4://"
+        )
+    return (proxy_type, parsed.hostname, parsed.port)
+
+
 @dataclass(slots=True)
 class TelegramDialog:
     peer_id: int
@@ -224,14 +244,22 @@ class SessionFileLock:
 class TelethonActor:
     """The sole owner of a Telethon client. This class deliberately has no mutation API."""
 
-    def __init__(self, api_id: int, api_hash: str, session_path: Path) -> None:
+    def __init__(
+        self, api_id: int, api_hash: str, session_path: Path, proxy: str | None = None
+    ) -> None:
         try:
             from telethon import TelegramClient
         except ImportError as exc:  # pragma: no cover - dependency is required in production
             raise RuntimeError("Telethon is required for Telegram connectivity") from exc
 
         session_path.parent.mkdir(parents=True, exist_ok=True)
-        self._client = TelegramClient(str(session_path), api_id, api_hash, receive_updates=True)
+        self._client = TelegramClient(
+            str(session_path),
+            api_id,
+            api_hash,
+            receive_updates=True,
+            proxy=_parse_proxy(proxy),
+        )
         self._operation_lock = asyncio.Lock()
         self._file_lock = SessionFileLock(session_path.with_suffix(".lock"))
         self._file_lock_acquired = False

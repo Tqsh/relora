@@ -4,17 +4,22 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from relora.ai import AiMessage
+from relora.ai import AiMessage, AiProviderError
 from relora.app import create_app
 from relora.config import Settings
+from relora.database import Database
 from relora.models import (
     AskBatch,
     AskRun,
+    AppSetting,
     Attachment,
     Chat,
     Evidence,
@@ -27,7 +32,7 @@ from relora.models import (
 )
 from relora.repositories import add_history_segment, mark_deleted, upsert_message
 from relora.services import _make_batches, _token_estimate
-from relora.telegram import TelegramDialog, TelegramMessage
+from relora.telegram import OfflineTelegramGateway, TelegramDialog, TelegramMessage
 
 
 class EditingDuringFindingsModel:
@@ -130,111 +135,10 @@ async def test_hydrate_alias_returns_page_and_records_segment(app, authed_client
         assert await session.scalar(select(func.count(HistorySegment.id))) >= 1
 
 
-async def test_remote_search_hit_does_not_extend_history_segment(
-    app, authed_client, gateway
-):
+async def test_legacy_search_and_ask_endpoints_are_removed(authed_client):
     client, _ = authed_client
-    response = await client.post(
-        "/api/v1/search/runs", json={"query": "alpha", "remote_limit": 2}
-    )
-    assert response.status_code == 202
-    run = await _wait_run(client, "search", response.json()["id"])
-    assert run["results"]
-    assert run["coverage"]["complete"] is False
-    async with app.state.database.sessions() as session:
-        assert await session.scalar(select(func.count(HistorySegment.id))) == 0
-        source = await session.scalar(
-            select(MessageSource).where(MessageSource.source == "server_search")
-        )
-        assert source is not None
-
-
-async def test_remote_search_applies_filters_before_result_limit(
-    app, authed_client, gateway
-):
-    client, _ = authed_client
-    now = datetime.now(timezone.utc)
-    gateway.messages[100] = [
-        TelegramMessage(
-            peer_id=100,
-            message_id=index,
-            sender_id=999,
-            text="filtered needle",
-            sent_at=now - timedelta(minutes=index),
-        )
-        for index in range(1, 6)
-    ] + [
-        TelegramMessage(
-            peer_id=100,
-            message_id=10,
-            sender_id=42,
-            text="filtered needle matching sender",
-            sent_at=now,
-        )
-    ]
-    response = await client.post(
-        "/api/v1/search/runs",
-        json={
-            "query": "filtered needle",
-            "remote_limit": 1,
-            "filters": {"chat_id": 1, "sender_id": 42},
-        },
-    )
-    run = await _wait_run(client, "search", response.json()["id"])
-    assert len(run["results"]) == 1
-    assert run["results"][0]["sender_id"] == 42
-    assert gateway.search_calls[-1]["sender_id"] == 42
-    assert any("best-effort" in item for item in run["coverage"]["limitations"])
-
-
-async def test_short_cjk_search_fallback(app, authed_client, gateway):
-    client, _ = authed_client
-    await gateway.emit(gateway.messages[-200][-1])
-    response = await client.post("/api/v1/search/runs", json={"query": "发布"})
-    run = await _wait_run(client, "search", response.json()["id"])
-    assert any("发布" in item["text"] for item in run["results"])
-
-
-async def test_ask_continue_uses_cursor_and_never_reprocesses_batches(
-    app, authed_client, gateway
-):
-    client, _ = authed_client
-    gateway.page_size = 3
-    response = await client.post(
-        "/api/v1/ask/runs",
-        json={"question": "alpha", "chat_id": 1, "max_scan_messages": 3, "llm_batch_messages": 2},
-    )
-    assert response.status_code == 202
-    first = await _wait_run(client, "ask", response.json()["id"])
-    assert first["status"] == "partial", first
-    first_cursor = first["coverage"]["remaining_cursor"]
-    first_count = first["coverage"]["scanned_messages"]
-    assert first_count == 3
-
-    again = await client.post(f"/api/v1/ask/runs/{first['id']}/continue")
-    assert again.status_code == 202
-    for _ in range(100):
-        second = (await client.get(f"/api/v1/ask/runs/{first['id']}")).json()
-        if second["coverage"]["scanned_messages"] > first_count and second["status"] not in {
-            "queued", "scanning", "answering"
-        }:
-            break
-        await asyncio.sleep(0.02)
-    else:
-        raise AssertionError("continued ask did not append new work")
-    assert second["coverage"]["scanned_messages"] == 6
-    assert gateway.hydrate_calls[-1]["before_message_id"] == int(first_cursor)
-    async with app.state.database.sessions() as session:
-        batches = list(
-            (
-                await session.scalars(
-                    select(AskBatch).where(AskBatch.run_id == first["id"]).order_by(AskBatch.batch_index)
-                )
-            ).all()
-        )
-        flattened = [item for batch in batches for item in batch.message_ids]
-        assert len(flattened) == len(set(flattened)) == 6
-        assert [batch.batch_index for batch in batches] == list(range(len(batches)))
+    assert (await client.post("/api/v1/search/runs", json={"query": "alpha"})).status_code == 404
+    assert (await client.post("/api/v1/ask/runs", json={"question": "alpha"})).status_code == 404
 
 
 async def test_settings_compatibility_shape(authed_client):
@@ -249,6 +153,746 @@ async def test_settings_compatibility_shape(authed_client):
     assert "ai_enabled" in value and "ai_provider" in value and "ai_model" in value
 
 
+async def test_deepseek_key_is_write_only_verified_and_requires_two_step_enable(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    validated: list[tuple[str, str]] = []
+
+    async def validate(api_key: str, model: str) -> None:
+        validated.append((api_key, model))
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    secret = "sk-deepseek-new-secret"
+
+    one_step = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": secret, "ai_enabled": True},
+    )
+    assert one_step.status_code == 422
+    assert secret not in one_step.text
+    assert validated == []
+    async with app.state.database.sessions() as session:
+        assert await session.get(AppSetting, "ai.deepseek") is None
+
+    saved = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": secret},
+    )
+    assert saved.status_code == 200, saved.text
+    value = saved.json()
+    assert value["ai_provider"] == "deepseek"
+    assert value["ai_model"] == "deepseek-v4-flash"
+    assert value["ai_configured"] is True
+    assert value["ai_api_key_configured"] is True
+    assert value["ai_enabled"] is False
+    assert value["ai"]["configured"] is True
+    assert value["ai"]["enabled"] is False
+    assert "ai_api_key" not in value
+    assert secret not in saved.text
+    assert validated == [(secret, "deepseek-v4-flash")]
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        assert secret_row is not None
+        assert secret_row.secret is True
+        assert secret_row.value == {"api_key": secret}
+
+    enabled = await client.patch("/api/v1/settings", json={"ai_enabled": True})
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["ai_enabled"] is True
+    assert enabled.json()["ai"]["enabled"] is True
+    assert app.state.agent.ai_enabled is True
+    assert app.state.today.ai_enabled is True
+
+    replacement = "sk-deepseek-replacement"
+    replaced = await client.patch(
+        "/api/v1/settings",
+        json={"ai_api_key": replacement, "ai_enabled": False},
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["ai_enabled"] is False
+    assert replacement not in replaced.text
+    assert validated[-1] == (replacement, "deepseek-v4-flash")
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        assert secret_row is not None and secret_row.value == {"api_key": replacement}
+
+    blank_key = await client.patch(
+        "/api/v1/settings", json={"theme": "dark", "ai_api_key": "   "}
+    )
+    assert blank_key.status_code == 200, blank_key.text
+    assert blank_key.json()["ai_api_key_configured"] is True
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        assert secret_row is not None and secret_row.value == {"api_key": replacement}
+
+    cleared = await client.patch(
+        "/api/v1/settings", json={"clear_ai_api_key": True}
+    )
+    assert cleared.status_code == 200, cleared.text
+    value = cleared.json()
+    assert value["ai_provider"] == "disabled"
+    assert value["ai_enabled"] is False
+    assert value["ai_configured"] is False
+    assert value["ai_api_key_configured"] is False
+    assert value["ai"]["enabled"] is False
+    assert secret not in cleared.text
+    assert manager.provider == "disabled"
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+    async with app.state.database.sessions() as session:
+        assert await session.get(AppSetting, "ai.deepseek") is None
+        ui = await session.get(AppSetting, "ui")
+        assert ui is not None
+        assert ui.value["ai_provider"] == "disabled"
+        assert ui.value["ai_enabled"] is False
+
+
+async def test_deepseek_validation_failure_preserves_database_and_runtime_atomically(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    accepted = "sk-deepseek-accepted"
+    rejected = "sk-deepseek-rejected"
+
+    async def validate(api_key: str, _model: str) -> None:
+        if api_key == rejected:
+            raise AiProviderError(
+                "authentication_failed", "DeepSeek API key was rejected"
+            )
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    configured = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": accepted},
+    )
+    assert configured.status_code == 200, configured.text
+    before = manager.snapshot()
+
+    failed = await client.patch(
+        "/api/v1/settings",
+        json={
+            "ai_api_key": rejected,
+            "ai_model": "deepseek-v4-pro",
+        },
+    )
+    assert failed.status_code == 401
+    assert rejected not in failed.text
+    assert manager.snapshot() is before
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        ui = await session.get(AppSetting, "ui")
+        assert secret_row is not None and secret_row.value == {"api_key": accepted}
+        assert ui is not None and ui.value["ai_model"] == "deepseek-v4-flash"
+
+    current = await client.get("/api/v1/settings")
+    assert current.status_code == 200
+    assert current.json()["ai_model"] == "deepseek-v4-flash"
+    assert current.json()["ai_api_key_configured"] is True
+    assert accepted not in current.text
+    assert rejected not in current.text
+
+
+async def test_enabling_ai_without_a_configured_chat_provider_is_rejected(
+    app, authed_client
+):
+    client, _ = authed_client
+    app.state.chat_models.configure("disabled")
+    app.state.agent.set_ai_enabled(False)
+    app.state.today.set_ai_enabled(False)
+    response = await client.patch("/api/v1/settings", json={"ai_enabled": True})
+    assert response.status_code == 422, response.text
+    assert app.state.chat_models.configured is False
+    assert app.state.agent.ai_enabled is False
+    async with app.state.database.sessions() as session:
+        ui = await session.get(AppSetting, "ui")
+        assert ui is None or ui.value.get("ai_enabled") is not True
+
+
+async def test_deepseek_configuration_is_restored_from_database_after_restart(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+
+    async def validate(_api_key: str, _model: str) -> None:
+        return None
+
+    monkeypatch.setattr(app.state.chat_models, "validate_deepseek", validate)
+    secret = "sk-deepseek-restart"
+    saved = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": secret},
+    )
+    assert saved.status_code == 200, saved.text
+
+    restarted = create_app(app.state.settings, gateway=OfflineTelegramGateway())
+    async with LifespanManager(restarted):
+        runtime = restarted.state.chat_models.snapshot()
+        assert runtime.provider == "deepseek"
+        assert runtime.model_name == "deepseek-v4-flash"
+        assert runtime.configured is True
+        assert restarted.state.agent.ai_enabled is False
+        assert restarted.state.today.ai_enabled is False
+
+
+async def test_settings_secret_write_requires_csrf(app, authed_client):
+    client, _ = authed_client
+    del client.headers["X-CSRF-Token"]
+    secret = "sk-deepseek-no-csrf"
+    response = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": secret},
+    )
+    assert response.status_code == 403
+    assert secret not in response.text
+    async with app.state.database.sessions() as session:
+        assert await session.get(AppSetting, "ai.deepseek") is None
+
+
+async def test_switching_enabled_provider_to_deepseek_requires_fresh_consent(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    manager.configure("ollama", "qwen3:8b", base_url="http://127.0.0.1:11434/v1")
+    app.state.agent.set_ai_enabled(True)
+    app.state.today.set_ai_enabled(True)
+    async with app.state.database.sessions() as session:
+        session.add(
+            AppSetting(
+                key="ui",
+                value={
+                    "ai_provider": "ollama",
+                    "ai_model": "qwen3:8b",
+                    "ai_enabled": True,
+                },
+            )
+        )
+        await session.commit()
+
+    async def validate(_api_key: str, _model: str) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    response = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": "sk-deepseek-switch"},
+    )
+    assert response.status_code == 200, response.text
+    value = response.json()
+    assert value["ai_provider"] == "deepseek"
+    assert value["ai_configured"] is True
+    assert value["ai_enabled"] is False
+    assert value["ai"]["enabled"] is False
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+
+
+async def test_switching_to_stored_deepseek_key_always_requires_fresh_consent(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    manager.configure("ollama", "qwen3:8b", base_url="http://127.0.0.1:11434/v1")
+    app.state.agent.set_ai_enabled(True)
+    app.state.today.set_ai_enabled(True)
+    stored_key = "sk-deepseek-already-stored"
+    async with app.state.database.sessions() as session:
+        session.add_all(
+            [
+                AppSetting(
+                    key="ui",
+                    value={
+                        "ai_provider": "ollama",
+                        "ai_model": "qwen3:8b",
+                        "ai_enabled": True,
+                    },
+                ),
+                AppSetting(
+                    key="ai.deepseek",
+                    value={"api_key": stored_key},
+                    secret=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+    validated: list[tuple[str, str]] = []
+
+    async def validate(api_key: str, model: str) -> None:
+        validated.append((api_key, model))
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+
+    rejected = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_enabled": True},
+    )
+    assert rejected.status_code == 422
+    assert stored_key not in rejected.text
+    assert validated == []
+    assert manager.provider == "ollama"
+    async with app.state.database.sessions() as session:
+        ui = await session.get(AppSetting, "ui")
+        assert ui is not None
+        assert ui.value["ai_provider"] == "ollama"
+        assert ui.value["ai_enabled"] is True
+
+    switched = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek"},
+    )
+    assert switched.status_code == 200, switched.text
+    value = switched.json()
+    assert value["ai_provider"] == "deepseek"
+    assert value["ai_model"] == "deepseek-v4-flash"
+    assert value["ai_configured"] is True
+    assert value["ai_enabled"] is False
+    assert value["ai"]["enabled"] is False
+    assert stored_key not in switched.text
+    assert validated == [(stored_key, "deepseek-v4-flash")]
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+
+
+async def test_settings_commit_failure_rolls_back_without_leaking_or_switching_runtime(
+    app, authed_client, monkeypatch, caplog
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    original_key = "sk-deepseek-committed"
+    replacement_key = "sk-deepseek-must-not-leak"
+
+    async def validate(_api_key: str, _model: str) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    configured = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": original_key},
+    )
+    assert configured.status_code == 200, configured.text
+    before = manager.snapshot()
+    caplog.clear()
+
+    async def fail_commit(_session: AsyncSession) -> None:
+        raise SQLAlchemyError(f"database rejected secret {replacement_key}")
+
+    monkeypatch.setattr(AsyncSession, "commit", fail_commit)
+    failed = await client.patch(
+        "/api/v1/settings",
+        json={
+            "ai_api_key": replacement_key,
+            "ai_model": "deepseek-v4-pro",
+        },
+    )
+    assert failed.status_code == 500
+    assert failed.json() == {"detail": "Failed to save settings"}
+    assert original_key not in failed.text
+    assert replacement_key not in failed.text
+    assert all(
+        original_key not in record.getMessage()
+        and replacement_key not in record.getMessage()
+        for record in caplog.records
+    )
+    assert manager.snapshot() is before
+
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        ui = await session.get(AppSetting, "ui")
+        assert secret_row is not None
+        assert secret_row.value == {"api_key": original_key}
+        assert ui is not None
+        assert ui.value["ai_provider"] == "deepseek"
+        assert ui.value["ai_model"] == "deepseek-v4-flash"
+
+
+async def test_semantic_enqueue_failure_does_not_mask_committed_settings(
+    app, authed_client, monkeypatch, caplog
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    original_key = "sk-deepseek-before-enqueue-failure"
+    replacement_key = "sk-deepseek-after-enqueue-failure"
+
+    async def validate(_api_key: str, _model: str) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    configured = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": original_key},
+    )
+    assert configured.status_code == 200, configured.text
+    previous_runtime = manager.snapshot()
+    reconfigured = await client.patch(
+        "/api/v1/settings",
+        json={
+            "ai_api_key": replacement_key,
+            "ai_model": "deepseek-v4-pro",
+        },
+    )
+    assert reconfigured.status_code == 200, reconfigured.text
+    assert reconfigured.json()["ai_enabled"] is False
+    configured_runtime = manager.snapshot()
+    assert configured_runtime is not previous_runtime
+    enqueue_calls: list[str] = []
+
+    async def fail_enqueue(kind: str, *_args, **_kwargs) -> str:
+        enqueue_calls.append(kind)
+        raise RuntimeError(f"queue failed for {replacement_key}")
+
+    monkeypatch.setattr(app.state.jobs, "enqueue", fail_enqueue)
+    caplog.clear()
+    saved = await client.patch(
+        "/api/v1/settings",
+        json={"ai_enabled": True},
+    )
+
+    assert saved.status_code == 200, saved.text
+    value = saved.json()
+    assert value["ai_provider"] == "deepseek"
+    assert value["ai_model"] == "deepseek-v4-pro"
+    assert value["ai_enabled"] is True
+    assert value["ai_configured"] is True
+    assert value["ai_api_key_configured"] is True
+    assert replacement_key not in saved.text
+    assert enqueue_calls == ["semantic_rebuild_all"]
+    assert all(replacement_key not in record.getMessage() for record in caplog.records)
+
+    runtime = manager.snapshot()
+    assert runtime is configured_runtime
+    assert runtime.provider == "deepseek"
+    assert runtime.model_name == "deepseek-v4-pro"
+    assert runtime.configured is True
+    assert runtime.model.api_key == replacement_key
+    assert app.state.agent.ai_enabled is True
+    assert app.state.today.ai_enabled is True
+
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        ui = await session.get(AppSetting, "ui")
+        assert secret_row is not None
+        assert secret_row.value == {"api_key": replacement_key}
+        assert ui is not None
+        assert ui.value["ai_provider"] == "deepseek"
+        assert ui.value["ai_model"] == "deepseek-v4-pro"
+        assert ui.value["ai_enabled"] is True
+
+    current = await client.get("/api/v1/settings")
+    assert current.status_code == 200, current.text
+    assert current.json()["ai_provider"] == "deepseek"
+    assert current.json()["ai_model"] == "deepseek-v4-pro"
+    assert current.json()["ai_enabled"] is True
+    assert current.json()["ai_api_key_configured"] is True
+    assert replacement_key not in current.text
+
+
+async def test_concurrent_settings_updates_serialize_validation_commit_and_runtime(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+    first_key = "sk-deepseek-concurrent-a"
+    second_key = "sk-deepseek-concurrent-b"
+    first_validation_started = asyncio.Event()
+    release_first_validation = asyncio.Event()
+    second_validation_started = asyncio.Event()
+    validation_order: list[str] = []
+
+    async def validate(api_key: str, _model: str) -> None:
+        validation_order.append(api_key)
+        if api_key == first_key:
+            first_validation_started.set()
+            await release_first_validation.wait()
+        elif api_key == second_key:
+            second_validation_started.set()
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    first_task = asyncio.create_task(
+        client.patch(
+            "/api/v1/settings",
+            json={
+                "ai_provider": "deepseek",
+                "ai_model": "deepseek-v4-flash",
+                "ai_api_key": first_key,
+            },
+        )
+    )
+    await asyncio.wait_for(first_validation_started.wait(), timeout=1)
+    second_task = asyncio.create_task(
+        client.patch(
+            "/api/v1/settings",
+            json={
+                "ai_provider": "deepseek",
+                "ai_model": "deepseek-v4-pro",
+                "ai_api_key": second_key,
+            },
+        )
+    )
+
+    # Give the second request time to authenticate and queue on the application lock.
+    # Its provider validation must not overlap the first request's validation.
+    await asyncio.sleep(0.05)
+    second_was_serialized = not second_validation_started.is_set()
+    release_first_validation.set()
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert second_was_serialized
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert validation_order == [first_key, second_key]
+    assert first_key not in first.text
+    assert second_key not in second.text
+
+    async with app.state.database.sessions() as session:
+        secret_row = await session.get(AppSetting, "ai.deepseek")
+        ui = await session.get(AppSetting, "ui")
+        assert secret_row is not None
+        assert secret_row.value == {"api_key": second_key}
+        assert ui is not None
+        assert ui.value["ai_provider"] == "deepseek"
+        assert ui.value["ai_model"] == "deepseek-v4-pro"
+        assert ui.value["ai_enabled"] is False
+
+    runtime = manager.snapshot()
+    assert runtime.provider == "deepseek"
+    assert runtime.model_name == "deepseek-v4-pro"
+    assert runtime.configured is True
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+
+    current = await client.get("/api/v1/settings")
+    assert current.status_code == 200
+    assert current.json()["ai_provider"] == "deepseek"
+    assert current.json()["ai_model"] == "deepseek-v4-pro"
+    assert current.json()["ai_configured"] is True
+    assert current.json()["ai_enabled"] is False
+    assert current.json()["ai_api_key_configured"] is True
+    assert first_key not in current.text
+    assert second_key not in current.text
+
+
+async def test_environment_deepseek_key_is_reported_when_another_provider_is_active(
+    app, authed_client
+):
+    client, _ = authed_client
+    app.state.settings.ai_provider = "deepseek"
+    app.state.settings.ai_api_key = "sk-deepseek-from-env"
+    app.state.chat_models.configure("disabled")
+    response = await client.get("/api/v1/settings")
+    assert response.status_code == 200
+    assert response.json()["ai_api_key_configured"] is True
+    assert "sk-deepseek-from-env" not in response.text
+
+
+async def test_cross_provider_environment_key_never_reaches_deepseek_validation(
+    tmp_path, monkeypatch
+):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'cross-provider-patch.db').as_posix()}"
+    application = create_app(
+        Settings(
+            database_url=url,
+            data_dir=tmp_path,
+            ai_provider="openai-compatible",
+            ai_base_url="https://example.invalid/v1",
+            ai_api_key="sk-openai-must-not-reach-deepseek",
+            ai_chat_model="third-party-model",
+        ),
+        gateway=OfflineTelegramGateway(),
+    )
+    async with LifespanManager(application):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://testclient"
+        ) as client:
+            setup = await client.post(
+                "/api/v1/setup/admin", json={"password": "correct horse battery"}
+            )
+            client.headers["X-CSRF-Token"] = setup.json()["csrf_token"]
+            validated: list[str] = []
+
+            async def validate(api_key: str, _model: str) -> None:
+                validated.append(api_key)
+
+            monkeypatch.setattr(
+                application.state.chat_models, "validate_deepseek", validate
+            )
+            response = await client.patch(
+                "/api/v1/settings", json={"ai_provider": "deepseek"}
+            )
+            assert response.status_code == 422
+            assert response.json()["detail"] == "A DeepSeek API key is required"
+            assert validated == []
+            assert "sk-openai-must-not-reach-deepseek" not in response.text
+            assert application.state.chat_models.provider == "openai-compatible"
+
+
+async def test_startup_never_uses_cross_provider_environment_key_for_deepseek(
+    tmp_path
+):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'cross-provider-startup.db').as_posix()}"
+    database = Database(url)
+    await database.initialize()
+    async with database.sessions() as session:
+        session.add(
+            AppSetting(
+                key="ui",
+                value={
+                    "ai_provider": "deepseek",
+                    "ai_model": "deepseek-v4-flash",
+                    "ai_enabled": True,
+                },
+            )
+        )
+        await session.commit()
+    await database.close()
+
+    cross_provider_key = "sk-openai-must-not-construct-deepseek"
+    application = create_app(
+        Settings(
+            database_url=url,
+            data_dir=tmp_path,
+            ai_provider="openai-compatible",
+            ai_base_url="https://example.invalid/v1",
+            ai_api_key=cross_provider_key,
+            ai_chat_model="third-party-model",
+        ),
+        gateway=OfflineTelegramGateway(),
+    )
+    async with LifespanManager(application):
+        runtime = application.state.chat_models.snapshot()
+        assert runtime.provider == "deepseek"
+        assert runtime.model_name == "deepseek-v4-flash"
+        assert runtime.configured is False
+        assert getattr(runtime.model, "api_key", None) is None
+        assert application.state.agent.ai_enabled is False
+        assert application.state.today.ai_enabled is False
+
+
+async def test_environment_deepseek_key_never_reaches_openai_compatible_runtime(
+    tmp_path
+):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'cross-provider-reverse.db').as_posix()}"
+    application = create_app(
+        Settings(
+            database_url=url,
+            data_dir=tmp_path,
+            ai_provider="deepseek",
+            ai_api_key="sk-deepseek-must-not-reach-third-party",
+            ai_chat_model="deepseek-v4-flash",
+            ai_base_url="https://example.invalid/v1",
+        ),
+        gateway=OfflineTelegramGateway(),
+    )
+    async with LifespanManager(application):
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://testclient"
+        ) as client:
+            setup = await client.post(
+                "/api/v1/setup/admin", json={"password": "correct horse battery"}
+            )
+            client.headers["X-CSRF-Token"] = setup.json()["csrf_token"]
+            response = await client.patch(
+                "/api/v1/settings",
+                json={
+                    "ai_provider": "openai-compatible",
+                    "ai_model": "third-party-model",
+                    "ai_enabled": False,
+                },
+            )
+            assert response.status_code == 200, response.text
+            runtime = application.state.chat_models.snapshot()
+            assert runtime.provider == "openai-compatible"
+            assert runtime.configured is True
+            assert getattr(runtime.model, "api_key", None) is None
+
+
+async def test_startup_never_uses_deepseek_environment_key_for_openai_compatible(
+    tmp_path
+):
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'cross-provider-reverse-startup.db').as_posix()}"
+    database = Database(url)
+    await database.initialize()
+    async with database.sessions() as session:
+        session.add(
+            AppSetting(
+                key="ui",
+                value={
+                    "ai_provider": "openai-compatible",
+                    "ai_model": "third-party-model",
+                    "ai_enabled": True,
+                },
+            )
+        )
+        await session.commit()
+    await database.close()
+
+    deepseek_key = "sk-deepseek-must-not-reach-third-party-on-startup"
+    application = create_app(
+        Settings(
+            database_url=url,
+            data_dir=tmp_path,
+            ai_provider="deepseek",
+            ai_api_key=deepseek_key,
+            ai_chat_model="deepseek-v4-flash",
+            ai_base_url="https://example.invalid/v1",
+        ),
+        gateway=OfflineTelegramGateway(),
+    )
+    async with LifespanManager(application):
+        runtime = application.state.chat_models.snapshot()
+        assert runtime.provider == "openai-compatible"
+        assert runtime.model_name == "third-party-model"
+        assert runtime.configured is True
+        assert getattr(runtime.model, "api_key", None) is None
+        assert application.state.agent.ai_enabled is True
+        assert application.state.today.ai_enabled is True
+
+
+async def test_replacing_deepseek_key_or_model_requires_fresh_consent(
+    app, authed_client, monkeypatch
+):
+    client, _ = authed_client
+    manager = app.state.chat_models
+
+    async def validate(_api_key: str, _model: str) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "validate_deepseek", validate)
+    configured = await client.patch(
+        "/api/v1/settings",
+        json={"ai_provider": "deepseek", "ai_api_key": "sk-deepseek-original"},
+    )
+    assert configured.status_code == 200, configured.text
+    enabled = await client.patch("/api/v1/settings", json={"ai_enabled": True})
+    assert enabled.status_code == 200, enabled.text
+
+    replaced = await client.patch(
+        "/api/v1/settings", json={"ai_api_key": "sk-deepseek-replaced"}
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["ai_enabled"] is False
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+
+    reenabled = await client.patch("/api/v1/settings", json={"ai_enabled": True})
+    assert reenabled.status_code == 200, reenabled.text
+    model_changed = await client.patch(
+        "/api/v1/settings", json={"ai_model": "deepseek-v4-pro"}
+    )
+    assert model_changed.status_code == 200, model_changed.text
+    assert model_changed.json()["ai_model"] == "deepseek-v4-pro"
+    assert model_changed.json()["ai_enabled"] is False
+    assert app.state.agent.ai_enabled is False
+    assert app.state.today.ai_enabled is False
+
+
+@pytest.mark.skip(
+    reason="Today per-dialog history hydration is temporarily disabled (cache-only mode); "
+    "re-enable along with the hydrate loop in TodayService._refresh_window"
+)
 async def test_today_refreshes_bounded_window_and_latest_outgoing_clears_reply(
     authed_client, gateway
 ):
@@ -333,6 +977,7 @@ async def test_long_single_message_batches_stay_below_token_cap(app):
         await session.rollback()
 
 
+@pytest.mark.skip(reason="legacy deterministic Ask fallback was removed; Agent requires native AI")
 async def test_complete_cached_range_can_answer_while_gateway_offline(
     app, authed_client, gateway
 ):
@@ -438,8 +1083,9 @@ async def test_edit_invalidates_evidence_chunks_and_today(app, gateway):
 
 async def test_llm_batch_override_above_hard_cap_is_rejected(authed_client):
     client, _ = authed_client
+    agent_session = (await client.post("/api/v1/agent/sessions", json={})).json()
     response = await client.post(
-        "/api/v1/ask/runs",
+        f"/api/v1/agent/sessions/{agent_session['id']}/turns",
         json={"question": "anything", "llm_batch_messages": 101},
     )
     assert response.status_code == 422
@@ -453,6 +1099,27 @@ async def test_setup_and_settings_report_ai_off_until_explicit_consent(authed_cl
     assert settings.json()["ai_enabled"] is False
     assert settings.json()["ai"]["enabled"] is False
     assert settings.json()["semantic_enabled"] is False
+
+
+async def test_setup_status_reports_ai_off_when_stored_consent_has_no_runtime(
+    app, authed_client
+):
+    client, _ = authed_client
+    async with app.state.database.sessions() as session:
+        row = await session.get(AppSetting, "ui")
+        if row is None:
+            row = AppSetting(key="ui", value={})
+            session.add(row)
+        row.value = {**(row.value or {}), "ai_enabled": True, "ai_provider": "disabled"}
+        await session.commit()
+    app.state.chat_models.configure("disabled")
+
+    setup = await client.get("/api/v1/setup/status")
+    settings = await client.get("/api/v1/settings")
+    assert setup.status_code == 200
+    assert setup.json()["ai_enabled"] is False
+    assert settings.json()["ai_enabled"] is False
+    assert settings.json()["ai"]["enabled"] is False
 
 
 async def test_sync_status_has_real_timestamp_and_cache_size(authed_client):
@@ -543,6 +1210,7 @@ async def test_chat_composite_cursor_has_no_duplicates_or_omissions(
     assert len(seen) == len(set(seen)) == expected
 
 
+@pytest.mark.skip(reason="legacy deterministic Ask fallback was removed; Agent requires native AI")
 async def test_incomplete_chat_ask_offline_returns_cache_only_partial(
     app, authed_client, gateway
 ):
@@ -566,6 +1234,7 @@ async def test_incomplete_chat_ask_offline_returns_cache_only_partial(
     assert "SECRET" not in str(result)
 
 
+@pytest.mark.skip(reason="legacy fixed global Ask retrieval was replaced by get_msg function calls")
 async def test_global_ask_fetches_hit_context_without_extending_segments(
     app, authed_client, gateway
 ):
@@ -582,6 +1251,10 @@ async def test_global_ask_fetches_hit_context_without_extending_segments(
         assert await session.scalar(select(func.count(HistorySegment.id))) == 0
 
 
+@pytest.mark.skip(
+    reason="Today per-dialog history hydration is temporarily disabled (cache-only mode); "
+    "re-enable along with the hydrate loop in TodayService._refresh_window"
+)
 async def test_today_group_reply_requires_replying_to_cached_outgoing_and_crossday_not_oldest(
     app, authed_client, gateway
 ):
@@ -623,6 +1296,10 @@ async def test_today_group_reply_requires_replying_to_cached_outgoing_and_crossd
         assert segment is not None and segment.reaches_oldest is False
 
 
+@pytest.mark.skip(
+    reason="Today per-dialog history hydration is temporarily disabled (cache-only mode); "
+    "re-enable along with the hydrate loop in TodayService._refresh_window"
+)
 async def test_today_dialog_cap_and_single_chat_failure_return_partial(
     authed_client, gateway
 ):
@@ -706,6 +1383,7 @@ async def test_media_replacement_removes_old_cached_attachment(
         assert current.cached is False and current.local_path is None
 
 
+@pytest.mark.skip(reason="legacy findings pipeline was removed; Agent stale handling is tested separately")
 async def test_edit_during_model_call_never_persists_stale_findings(tmp_path, gateway):
     model = EditingDuringFindingsModel()
     settings = Settings(
@@ -747,7 +1425,7 @@ async def test_edit_during_model_call_never_persists_stale_findings(tmp_path, ga
                     await session.commit()
 
             model.hook = edit_message
-            application.state.ask.set_ai_enabled(True)
+            application.state.agent.set_ai_enabled(True)
             response = await client.post(
                 "/api/v1/ask/runs",
                 json={

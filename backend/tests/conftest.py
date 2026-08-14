@@ -19,6 +19,7 @@ from relora.telegram import (
     TelegramDialog,
     TelegramMessage,
     TelegramPage,
+    TelegramPeerInfo,
 )
 
 
@@ -30,6 +31,7 @@ class FakeTelegramGateway:
         self.on_delete: DeleteCallback | None = None
         self.hydrate_calls: list[dict[str, Any]] = []
         self.search_calls: list[dict[str, Any]] = []
+        self.peer_info_calls: list[int] = []
         self.catch_up_calls = 0
         self.contacts_calls = 0
         self.read_ack_calls = 0
@@ -111,6 +113,26 @@ class FakeTelegramGateway:
     async def list_contacts(self) -> list[dict[str, Any]]:
         self.contacts_calls += 1
         return []
+
+    async def get_peer_info(self, peer_id: int) -> TelegramPeerInfo:
+        self.peer_info_calls.append(peer_id)
+        dialog = next((item for item in self.dialogs if item.peer_id == peer_id), None)
+        if dialog is None:
+            raise LookupError("dialog not found")
+        return TelegramPeerInfo(
+            peer_id=peer_id,
+            kind=dialog.kind,
+            title=dialog.title,
+            username=dialog.username,
+            about=("Release announcements" if peer_id == -200 else "Direct conversation"),
+            participants_count=120 if peer_id == -200 else None,
+            created_at=datetime.now(timezone.utc) - timedelta(days=365),
+            broadcast=peer_id == -200,
+            verified=peer_id == -200,
+            bot=dialog.bot,
+            linked_peer_id=100 if peer_id == -200 else None,
+            linked_title="Alice" if peer_id == -200 else None,
+        )
 
     async def hydrate(
         self,

@@ -27,7 +27,12 @@ class Database:
         self.fts_tokenizer = "unknown"
         self.degraded_reasons: list[str] = []
         connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        self.engine: AsyncEngine = create_async_engine(url, echo=echo, connect_args=connect_args)
+        self.engine: AsyncEngine = create_async_engine(
+            url,
+            echo=echo,
+            hide_parameters=True,
+            connect_args=connect_args,
+        )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
         if url.startswith("sqlite"):
@@ -36,7 +41,7 @@ class Database:
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.close()
                 # sqlite-vec is optional at runtime; FTS-only operation remains supported.
                 try:
@@ -106,6 +111,107 @@ class Database:
                     "NOT NULL DEFAULT '[]'"
                 )
             )
+
+        rows = await connection.execute(text("PRAGMA table_info(ask_runs)"))
+        ask_run_columns = {str(row[1]) for row in rows}
+        if "phase" not in ask_run_columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE ask_runs ADD COLUMN phase VARCHAR(32) "
+                    "NOT NULL DEFAULT 'queued'"
+                )
+            )
+        if "draft_answer" not in ask_run_columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE ask_runs ADD COLUMN draft_answer TEXT "
+                    "NOT NULL DEFAULT ''"
+                )
+            )
+        if "trace_sequence" not in ask_run_columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE ask_runs ADD COLUMN trace_sequence INTEGER "
+                    "NOT NULL DEFAULT 0"
+                )
+            )
+
+        agent_run_columns: dict[str, str] = {
+            "session_id": "VARCHAR(64)",
+            "turn_index": "INTEGER NOT NULL DEFAULT 1",
+            "provider": "VARCHAR(64) NOT NULL DEFAULT ''",
+            "model": "VARCHAR(256) NOT NULL DEFAULT ''",
+            "agent_version": "VARCHAR(32) NOT NULL DEFAULT 'agent-v2'",
+            "prompt_version": "VARCHAR(32) NOT NULL DEFAULT 'prompt-v2'",
+            "tool_schema_version": "VARCHAR(32) NOT NULL DEFAULT 'tools-v2'",
+            "budget": "JSON NOT NULL DEFAULT '{}'",
+            "artifacts": "JSON NOT NULL DEFAULT '[]'",
+            "started_at": "DATETIME",
+            "completed_at": "DATETIME",
+            "metrics": "JSON NOT NULL DEFAULT '{}'",
+        }
+        for column_name, column_sql in agent_run_columns.items():
+            if column_name not in ask_run_columns:
+                await connection.execute(
+                    text(f"ALTER TABLE ask_runs ADD COLUMN {column_name} {column_sql}")
+                )
+
+        tool_rows = await connection.execute(text("PRAGMA table_info(ask_tool_calls)"))
+        tool_columns = {str(row[1]) for row in tool_rows}
+        if tool_columns and "decision_round" not in tool_columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE ask_tool_calls ADD COLUMN decision_round INTEGER "
+                    "NOT NULL DEFAULT 0"
+                )
+            )
+
+        # Every legacy Ask becomes an isolated one-turn Agent session. This preserves
+        # its canonical answer/evidence without inventing conversation context.
+        orphan_count = await connection.scalar(
+            text("SELECT COUNT(*) FROM ask_runs WHERE session_id IS NULL")
+        )
+        if orphan_count:
+            admin_id = await connection.scalar(text("SELECT id FROM admins ORDER BY id LIMIT 1"))
+            if admin_id is not None:
+                await connection.execute(
+                    text(
+                        "INSERT INTO agent_sessions "
+                        "(id, admin_id, title, status, default_chat_id, default_start, "
+                        "default_end, summary, summary_through_turn, summary_valid, turn_count, "
+                        "last_activity_at, created_at, updated_at) "
+                        "SELECT 'legacy-' || id, :admin_id, substr(question, 1, 40), 'active', "
+                        "chat_id, requested_start, requested_end, '', 0, 1, 1, "
+                        "COALESCE(updated_at, created_at, CURRENT_TIMESTAMP), "
+                        "COALESCE(created_at, CURRENT_TIMESTAMP), "
+                        "COALESCE(updated_at, created_at, CURRENT_TIMESTAMP) "
+                        "FROM ask_runs WHERE session_id IS NULL"
+                    ),
+                    {"admin_id": int(admin_id)},
+                )
+                await connection.execute(
+                    text(
+                        "UPDATE ask_runs SET session_id = 'legacy-' || id, turn_index = 1 "
+                        "WHERE session_id IS NULL"
+                    )
+                )
+
+        await connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_session_turn_idx "
+                "ON ask_runs(session_id, turn_index)"
+            )
+        )
+        await connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_agent_runs_session_status "
+                "ON ask_runs(session_id, status)"
+            )
+        )
+
+        # Search is now an Agent tool, not a separately persisted product flow.
+        await connection.execute(text("DROP TABLE IF EXISTS search_results"))
+        await connection.execute(text("DROP TABLE IF EXISTS search_runs"))
 
     async def close(self) -> None:
         await self.engine.dispose()

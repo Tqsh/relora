@@ -10,7 +10,7 @@ from relora.ai import VectorIndex
 from relora.database import Database
 from relora.models import AskBatch, AskRun, Evidence, HistorySegment, Message, SemanticChunk
 from relora.repositories import add_history_segment, clear_cache, local_search, upsert_message
-from relora.schemas import SearchFilters
+from relora.schemas import MessageQueryFilters
 from relora.services import _range_covered
 from relora.telegram import TelegramMessage
 
@@ -293,29 +293,29 @@ async def test_local_search_filters_before_limit_and_maps_attachment_categories(
         )
         await session.commit()
         long_results = await local_search(
-            session, "commonkeyword", SearchFilters(chat_id=target.chat_id), limit=1
+            session, "commonkeyword", MessageQueryFilters(chat_id=target.chat_id), limit=1
         )
         assert long_results and long_results[0][0].chat_id == target.chat_id
         short_results = await local_search(
-            session, "发布", SearchFilters(chat_id=target.chat_id), limit=10
+            session, "发布", MessageQueryFilters(chat_id=target.chat_id), limit=10
         )
         assert {row[0].id for row in short_results} >= {target.id, document.id, link.id}
         images = await local_search(
             session,
             "commonkeyword",
-            SearchFilters(chat_id=target.chat_id, attachment_type="image"),
+            MessageQueryFilters(chat_id=target.chat_id, attachment_type="image"),
             limit=10,
         )
         files = await local_search(
             session,
             "commonkeyword",
-            SearchFilters(chat_id=target.chat_id, attachment_type="file"),
+            MessageQueryFilters(chat_id=target.chat_id, attachment_type="file"),
             limit=10,
         )
         links = await local_search(
             session,
             "commonkeyword",
-            SearchFilters(chat_id=target.chat_id, attachment_type="link"),
+            MessageQueryFilters(chat_id=target.chat_id, attachment_type="link"),
             limit=10,
         )
         assert {row[0].id for row in images} == {target.id}

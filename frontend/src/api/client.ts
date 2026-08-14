@@ -1,12 +1,14 @@
 import type {
   AppSettings,
-  AskRun,
+  AppSettingsUpdate,
+  AgentLogItem,
+  AgentRun,
+  AgentSession,
+  AskActivity,
   Chat,
   CursorPage,
   EventEnvelope,
   Message,
-  SearchFilters,
-  SearchRun,
   SetupStatus,
   SyncStatus,
   TelegramStatus,
@@ -46,6 +48,21 @@ export class ApiError extends Error {
 
 type RequestOptions = Omit<RequestInit, 'body'> & { body?: unknown }
 
+const errorMessage = (detail: unknown, status: number) => {
+  if (typeof detail === 'string' && detail) return detail
+  if (detail && typeof detail === 'object' && 'detail' in detail) {
+    const value = (detail as { detail: unknown }).detail
+    if (typeof value === 'string') return value
+    if (Array.isArray(value)) {
+      const messages = value
+        .map((item) => item && typeof item === 'object' && 'msg' in item ? String(item.msg) : '')
+        .filter(Boolean)
+      if (messages.length) return messages.join('；')
+    }
+  }
+  return `请求失败（${status}）`
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const headers = new Headers(options.headers)
   if (options.body !== undefined) headers.set('Content-Type', 'application/json')
@@ -65,10 +82,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     let detail: unknown
     try { detail = await response.json() } catch { detail = await response.text() }
-    const message = typeof detail === 'object' && detail && 'detail' in detail
-      ? String((detail as { detail: unknown }).detail)
-      : `请求失败（${response.status}）`
-    throw new ApiError(message, response.status, detail)
+    throw new ApiError(errorMessage(detail, response.status), response.status, detail)
   }
   if (response.status === 204) return undefined as T
   const payload = await response.json() as T
@@ -215,44 +229,195 @@ const normalizeToday = (wire: Record<string, unknown>): TodayResponse => {
   return { date: String(wire.date ?? ''), sections, coverage: (wire.coverage as TodayResponse['coverage']) ?? fallbackCoverage('today_window') }
 }
 
-const normalizeSearchRun = (wire: Record<string, unknown>): SearchRun => ({
-  id: String(wire.id ?? ''),
-  query: String(wire.query ?? ''),
-  status: String(wire.status ?? 'running') === 'complete' ? 'completed' : String(wire.status ?? 'running'),
-  results: (Array.isArray(wire.results) ? wire.results : []).map((item) => {
-    const value = item as WireMessage
-    const message = normalizeMessage(value)
-    const origin = value.origin === 'telegram' ? 'telegram' : value.origin === 'both' ? 'both' : 'local'
-    return { id: message.id, message, origin, score: typeof value.score === 'number' ? value.score : undefined }
-  }),
-  coverage: wire.coverage as SearchRun['coverage'],
-  error: typeof wire.error === 'string' ? wire.error : null,
-})
+const objectValue = (value: unknown): Record<string, unknown> => value && typeof value === 'object'
+  ? value as Record<string, unknown>
+  : {}
 
-const normalizeAskRun = (wire: Record<string, unknown>): AskRun => {
+const stringValue = (...values: unknown[]) => {
+  const value = values.find((item) => typeof item === 'string' && item.trim())
+  return typeof value === 'string' ? value : ''
+}
+
+const finiteNumber = (...values: unknown[]) => {
+  const value = values.find((item) => typeof item === 'number' && Number.isFinite(item))
+  return typeof value === 'number' ? value : null
+}
+
+const stringList = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : []
+
+const phaseLabel = (phase: string) => ({
+  queued: '任务已加入队列', planning: '正在分析问题', retrieving: '正在查找 Telegram 信息',
+  verifying: '正在核验证据', answering: '正在生成回答', completed: '回答已完成',
+  partial: '已基于当前证据生成部分回答', failed: '任务未能完成', stale: '部分证据已发生变化',
+}[phase] ?? phase)
+
+const toolLabel = (toolName: string, status: 'running' | 'completed' | 'failed') => {
+  const action = ({
+    find_dialogs: '筛选相关会话', get_peer_info: '读取会话资料',
+    search_messages: '搜索相关消息', get_messages: '读取消息上下文',
+  } as Record<string, string>)[toolName] ?? '读取 Telegram 信息'
+  return status === 'completed' ? `${action}完成` : status === 'failed' ? `${action}失败` : `正在${action}`
+}
+
+const traceActivity = (raw: Record<string, unknown>, index: number): AskActivity | null => {
+  if (typeof raw.kind === 'string') return raw as unknown as AskActivity
+  const data = objectValue(raw.data)
+  const type = stringValue(raw.type)
+  const seq = finiteNumber(raw.seq) ?? index + 1
+  const at = stringValue(raw.at) || new Date(0).toISOString()
+  const phase = stringValue(raw.phase, data.phase) || 'planning'
+  if (type === 'ask.run.started' || type === 'ask.phase.changed') {
+    return { kind: 'phase', id: `phase:${seq}`, seq, at, phase, label: stringValue(data.label, data.summary) || phaseLabel(phase) }
+  }
+  if (type === 'ask.reasoning.summary') {
+    const summary = stringValue(data.summary, data.message, data.text)
+    return summary ? { kind: 'reasoning', id: `reasoning:${seq}`, seq, at, summary } : null
+  }
+  if (type.startsWith('ask.tool.')) {
+    const status = type.endsWith('.completed') ? 'completed' : type.endsWith('.failed') ? 'failed' : 'running'
+    const toolName = stringValue(data.tool_name, data.tool, data.name) || 'telegram_tool'
+    const callId = stringValue(data.call_id, data.tool_call_id, data.id) || toolName
+    const argumentsValue = objectValue(data.safe_arguments ?? data.arguments ?? data.parameters ?? data.args)
+    return {
+      kind: 'tool', id: `tool:${callId}`, seq, at, call_id: callId, tool_name: toolName,
+      label: stringValue(data.label, data.summary) || toolLabel(toolName, status), status,
+      safe_arguments: argumentsValue,
+      result_count: finiteNumber(data.result_count, data.count, data.results_count),
+      duration_ms: finiteNumber(data.duration_ms, data.elapsed_ms),
+      truncated: Boolean(data.truncated),
+      evidence_ids: stringList(data.evidence_ids ?? data.evidence_refs),
+      error: stringValue(data.error, data.message) || null,
+    }
+  }
+  if (type === 'ask.run.stale' || type === 'ask.run.failed') {
+    const error = type === 'ask.run.failed'
+    return {
+      kind: 'notice', id: `notice:${seq}`, seq, at, tone: error ? 'error' : 'warning',
+      message: stringValue(data.message, data.error, data.reason) || (error ? '任务未能完成。' : '部分证据已发生变化。'),
+    }
+  }
+  return null
+}
+
+const normalizeActivities = (wire: unknown): AskActivity[] => {
+  const activities: AskActivity[] = []
+  for (const [index, item] of (Array.isArray(wire) ? wire : []).entries()) {
+    const activity = traceActivity(objectValue(item), index)
+    if (!activity) continue
+    if (activity.kind === 'tool') {
+      const existing = activities.findIndex((value) => value.kind === 'tool' && value.call_id === activity.call_id)
+      if (existing >= 0) {
+        const previous = activities[existing] as Extract<AskActivity, { kind: 'tool' }>
+        activities[existing] = {
+          ...previous, ...activity,
+          safe_arguments: Object.keys(activity.safe_arguments).length ? activity.safe_arguments : previous.safe_arguments,
+          evidence_ids: activity.evidence_ids.length ? activity.evidence_ids : previous.evidence_ids,
+        }
+        continue
+      }
+    }
+    activities.push(activity)
+  }
+  return activities
+}
+
+const normalizeAgentRun = (wire: Record<string, unknown>): AgentRun => {
   const answer = wire.answer && typeof wire.answer === 'object' ? wire.answer as Record<string, unknown> : {}
   const evidence = (Array.isArray(wire.evidence) ? wire.evidence : []).map((raw) => {
     const value = raw as Record<string, unknown>
+    const snapshot = objectValue(value.snapshot)
+    const evidenceRef = stringValue(value.evidence_ref)
+    if (value.kind === 'chat' || evidenceRef.startsWith('chat:')) {
+      const chatId = String(value.chat_id ?? snapshot.chat_id ?? '')
+      const title = stringValue(value.title, snapshot.title, snapshot.chat_title) || 'Telegram 会话'
+      return {
+        kind: 'chat' as const,
+        id: evidenceRef || `chat:${String(value.id ?? chatId)}`,
+        chat_id: chatId,
+        chat_title: title,
+        title,
+        username: stringValue(snapshot.username) || null,
+        description: stringValue(snapshot.description, snapshot.about, snapshot.bio) || null,
+        participant_count: finiteNumber(snapshot.participant_count, snapshot.participants_count),
+        peer_kind: stringValue(snapshot.kind, snapshot.peer_kind) || null,
+        observed_at: stringValue(value.observed_at, snapshot.observed_at) || new Date(0).toISOString(),
+        stale: Boolean(value.stale),
+        snapshot,
+      }
+    }
     const message = value.message && typeof value.message === 'object' ? normalizeMessage(value.message as WireMessage) : null
     return {
-      id: `message:${String(value.message_id ?? message?.id ?? '')}`, message_id: String(value.message_id ?? message?.id ?? ''), chat_id: message?.chat_id ?? '',
+      kind: 'message' as const,
+      id: evidenceRef || `message:${String(value.message_id ?? message?.id ?? '')}`, message_id: String(value.message_id ?? message?.id ?? ''), chat_id: message?.chat_id ?? String(value.chat_id ?? ''),
       chat_title: message?.chat_title || '聊天', sender_name: message?.sender_name || '未知发送者', sent_at: message?.sent_at || new Date(0).toISOString(),
       excerpt: typeof value.quote === 'string' ? value.quote : message?.text ?? '', deleted: Boolean(value.deleted),
     }
   })
   const rawClaims = Array.isArray(answer.claims) ? answer.claims : []
+  const activities = normalizeActivities(wire.activities ?? wire.trace_events)
+  const traceSequence = finiteNumber(wire.trace_sequence) ?? activities.reduce((max, item) => Math.max(max, item.seq), 0)
+  const status = String(wire.status ?? 'running') === 'complete' ? 'completed' : String(wire.status ?? 'running')
   return {
-    id: String(wire.id ?? ''), question: String(wire.question ?? ''), status: String(wire.status ?? 'running') === 'complete' ? 'completed' : String(wire.status ?? 'running'),
-    answer: typeof answer.answer === 'string' ? answer.answer : typeof answer.text === 'string' ? answer.text : null,
+    id: String(wire.id ?? ''), session_id: String(wire.session_id ?? ''), turn_index: Number(wire.turn_index ?? 0), question: String(wire.question ?? ''), status,
+    phase: stringValue(wire.phase) || (status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'planning'),
+    answer: typeof wire.answer === 'string' ? wire.answer : typeof answer.answer === 'string' ? answer.answer : typeof answer.text === 'string' ? answer.text : null,
+    draft_answer: stringValue(wire.draft_answer),
     claims: rawClaims.map((raw, index) => {
       const claim = raw as Record<string, unknown>
       return { id: String(claim.id ?? index), text: String(claim.text ?? claim.claim ?? ''), evidence_ids: Array.isArray(claim.evidence_ids) ? claim.evidence_ids.map(String) : [] }
     }),
     evidence,
-    coverage: wire.coverage as AskRun['coverage'],
+    activities,
+    trace_sequence: traceSequence,
+    artifacts: (Array.isArray(wire.artifacts) ? wire.artifacts : Array.isArray(answer.artifacts) ? answer.artifacts : []) as AgentRun['artifacts'],
+    provider: stringValue(wire.provider),
+    model: stringValue(wire.model),
+    started_at: typeof wire.started_at === 'string' ? wire.started_at : null,
+    completed_at: typeof wire.completed_at === 'string' ? wire.completed_at : null,
+    metrics: objectValue(wire.metrics),
+    streaming_unavailable: Boolean(wire.streaming_unavailable ?? answer.streaming_unavailable),
+    coverage: (wire.coverage as AgentRun['coverage']) ?? fallbackCoverage('agent'),
     progress: typeof wire.progress === 'number' ? wire.progress : undefined,
     progress_label: typeof wire.progress_label === 'string' ? wire.progress_label : undefined,
     error: typeof wire.error === 'string' ? wire.error : null,
+  }
+}
+
+const normalizeAgentSession = (wire: Record<string, unknown>): AgentSession => ({
+  id: String(wire.id ?? ''),
+  title: String(wire.title ?? '新对话'),
+  status: wire.status === 'archived' ? 'archived' : 'active',
+  default_chat_id: wire.default_chat_id == null ? null : String(wire.default_chat_id),
+  default_start: typeof wire.default_start === 'string' ? wire.default_start : null,
+  default_end: typeof wire.default_end === 'string' ? wire.default_end : null,
+  summary_through_turn: Number(wire.summary_through_turn ?? 0),
+  turn_count: Number(wire.turn_count ?? 0),
+  last_activity_at: String(wire.last_activity_at ?? new Date(0).toISOString()),
+  created_at: String(wire.created_at ?? new Date(0).toISOString()),
+  updated_at: String(wire.updated_at ?? new Date(0).toISOString()),
+})
+
+const normalizeSettings = (wire: Record<string, unknown>): AppSettings => {
+  const ai = wire.ai && typeof wire.ai === 'object' ? wire.ai as Record<string, unknown> : {}
+  return {
+    theme: wire.theme === 'light' || wire.theme === 'dark' ? wire.theme : 'system',
+    today_include_muted: Boolean(wire.today_include_muted),
+    today_include_archived: Boolean(wire.today_include_archived),
+    today_sources: Array.isArray(wire.today_sources) ? wire.today_sources.map(Number).filter(Number.isFinite) : [],
+    remote_search_limit: Number(wire.remote_search_limit ?? 200),
+    max_scan_messages: Number(wire.max_scan_messages ?? 5000),
+    llm_batch_messages: Number(wire.llm_batch_messages ?? 100),
+    cache_limit_bytes: Number(wire.cache_limit_bytes ?? wire.attachment_cache_bytes ?? 2 * 1024 ** 3),
+    ai_enabled: Boolean(wire.ai_enabled),
+    ai_provider: String(wire.ai_provider ?? ai.provider ?? 'disabled') as AppSettings['ai_provider'],
+    ai_model: wire.ai_model == null ? (ai.chat_model == null ? null : String(ai.chat_model)) : String(wire.ai_model),
+    embedding_provider: wire.embedding_provider == null ? null : String(wire.embedding_provider) as AppSettings['embedding_provider'],
+    embedding_model: wire.embedding_model == null ? null : String(wire.embedding_model),
+    ai_configured: Boolean(wire.ai_configured ?? ai.configured),
+    ai_api_key_configured: Boolean(wire.ai_api_key_configured ?? ai.api_key_configured),
+    restart_required: Boolean(wire.restart_required),
+    restart_required_fields: Array.isArray(wire.restart_required_fields) ? wire.restart_required_fields.map(String) : [],
+    settings_note: typeof wire.settings_note === 'string' ? wire.settings_note : undefined,
   }
 }
 
@@ -301,21 +466,25 @@ export const api = {
     }).then(normalizeMessagePage)
   },
 
-  createSearchRun: (query: string, filters: SearchFilters) => request<Record<string, unknown>>('/search/runs', {
-    method: 'POST', body: { query, filters, remote_limit: filters.remote_limit },
-  }).then(normalizeSearchRun),
-  getSearchRun: (runId: string) => request<Record<string, unknown>>(`/search/runs/${encodeURIComponent(runId)}`).then(normalizeSearchRun),
-
-  createAskRun: (payload: {
+  getAgentSessions: (includeArchived = false) => request<Array<Record<string, unknown>>>(`/agent/sessions${queryString({ include_archived: includeArchived || undefined })}`).then((rows) => rows.map(normalizeAgentSession)),
+  createAgentSession: (payload: { title?: string; default_chat_id?: string | null; default_start?: string | null; default_end?: string | null } = {}) => request<Record<string, unknown>>('/agent/sessions', { method: 'POST', body: payload }).then(normalizeAgentSession),
+  getAgentSession: (sessionId: string) => request<Record<string, unknown>>(`/agent/sessions/${encodeURIComponent(sessionId)}`).then(normalizeAgentSession),
+  patchAgentSession: (sessionId: string, payload: Partial<Pick<AgentSession, 'title' | 'status' | 'default_chat_id' | 'default_start' | 'default_end'>>) => request<Record<string, unknown>>(`/agent/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', body: payload }).then(normalizeAgentSession),
+  deleteAgentSession: (sessionId: string) => request<void>(`/agent/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  getAgentTurns: (sessionId: string, beforeTurn?: number, limit = 20) => request<Array<Record<string, unknown>>>(`/agent/sessions/${encodeURIComponent(sessionId)}/turns${queryString({ before_turn: beforeTurn, limit })}`).then((rows) => rows.map(normalizeAgentRun)),
+  createAgentTurn: (sessionId: string, payload: {
     question: string
     chat_id?: string | null
     start?: string | null
     end?: string | null
     max_scan_messages?: number
     llm_batch_messages?: number
-  }) => request<Record<string, unknown>>('/ask/runs', { method: 'POST', body: payload }).then(normalizeAskRun),
-  getAskRun: (runId: string) => request<Record<string, unknown>>(`/ask/runs/${encodeURIComponent(runId)}`).then(normalizeAskRun),
-  continueAskRun: (runId: string) => request<Record<string, unknown>>(`/ask/runs/${encodeURIComponent(runId)}/continue`, { method: 'POST' }).then(normalizeAskRun),
+  }) => request<Record<string, unknown>>(`/agent/sessions/${encodeURIComponent(sessionId)}/turns`, { method: 'POST', body: payload }).then(normalizeAgentRun),
+  getAgentRun: (runId: string) => request<Record<string, unknown>>(`/agent/runs/${encodeURIComponent(runId)}`).then(normalizeAgentRun),
+  continueAgentRun: (runId: string) => request<Record<string, unknown>>(`/agent/runs/${encodeURIComponent(runId)}/continue`, { method: 'POST' }).then(normalizeAgentRun),
+  getAgentLogs: (filters: Record<string, string | number | undefined> = {}) => request<AgentLogItem[]>(`/agent/logs${queryString(filters)}`),
+  getAgentLog: (runId: string) => request<Record<string, unknown>>(`/agent/logs/${encodeURIComponent(runId)}`),
+  agentLogExportUrl: (runId: string) => `${API_BASE}/agent/logs/${encodeURIComponent(runId)}/export`,
 
   getSyncStatus: async () => {
     const wire = await request<Record<string, unknown>>('/sync/status')
@@ -331,41 +500,69 @@ export const api = {
     } satisfies SyncStatus
   },
   retrySync: () => request<void>('/sync/retry', { method: 'POST' }),
-  getSettings: () => request<AppSettings>('/settings'),
-  updateSettings: (settings: Partial<AppSettings>) => request<AppSettings>('/settings', { method: 'PATCH', body: settings }),
+  getSettings: () => request<Record<string, unknown>>('/settings').then(normalizeSettings),
+  updateSettings: (settings: AppSettingsUpdate) => request<Record<string, unknown>>('/settings', { method: 'PATCH', body: settings }).then(normalizeSettings),
   clearCache: (payload: { chat_id?: string; start?: string; end?: string; attachments_only?: boolean }) =>
     request<{ deleted_messages?: number; reclaimed_bytes?: number }>('/cache/clear', { method: 'POST', body: payload }),
   cacheAttachment: (id: string) => request<{ id: number | string; cached: boolean; content_url?: string }>(`/attachments/${encodeURIComponent(id)}/cache`, { method: 'POST' }),
   attachmentContentUrl,
 }
 
-export interface StreamHandle { close: () => void }
+export interface StreamHandle {
+  close: () => void
+  getCursor: () => number
+}
+
+export interface EventStreamOptions {
+  /** Per-run event sequence already represented by the loaded snapshot. */
+  after?: number
+  onCursor?: (sequence: number) => void
+}
 
 export function openEventStream<T = unknown>(
   path: string,
   onEvent: (event: EventEnvelope<T>) => void,
   onConnection?: (connected: boolean) => void,
+  options: EventStreamOptions = {},
 ): StreamHandle {
   let closed = false
   let source: EventSource | null = null
   let retryTimer: number | undefined
   let retry = 1000
+  let cursor = Math.max(0, Math.floor(options.after ?? 0))
+
+  const streamUrl = () => {
+    if (options.after === undefined) return `${API_BASE}${path}`
+    const separator = path.includes('?') ? '&' : '?'
+    return `${API_BASE}${path}${separator}after=${cursor}`
+  }
 
   const connect = () => {
     if (closed) return
-    source = new EventSource(`${API_BASE}${path}`, { withCredentials: true })
+    source = new EventSource(streamUrl(), { withCredentials: true })
     source.onopen = () => { retry = 1000; onConnection?.(true) }
     const handleMessage = (message: MessageEvent<string>, namedType = 'message') => {
       try {
         const parsed = JSON.parse(message.data) as EventEnvelope<T> | T
-        if (parsed && typeof parsed === 'object' && 'type' in parsed) onEvent(parsed as EventEnvelope<T>)
-        else onEvent({ type: namedType, data: parsed as T })
+        const event = parsed && typeof parsed === 'object' && 'type' in parsed
+          ? parsed as EventEnvelope<T>
+          : { type: namedType, data: parsed as T }
+        const eventSequence = typeof event.seq === 'number' && Number.isFinite(event.seq)
+          ? Math.floor(event.seq)
+          : /^\d+$/.test(message.lastEventId || '') ? Number(message.lastEventId) : 0
+        if (eventSequence > 0 && eventSequence <= cursor) return
+        if (eventSequence > cursor) {
+          cursor = eventSequence
+          options.onCursor?.(cursor)
+        }
+        onEvent(event)
       } catch { /* heartbeat or malformed event */ }
     }
     source.onmessage = (message) => handleMessage(message)
     const namedEvents = [
-      'search.started', 'search.local', 'search.remote', 'search.complete', 'search.failed',
-      'ask.started', 'ask.hydrating', 'ask.indexing', 'ask.batch', 'ask.partial', 'ask.complete', 'ask.failed',
+      'ask.run.started', 'ask.phase.changed', 'ask.reasoning.summary',
+      'ask.tool.started', 'ask.tool.completed', 'ask.tool.failed',
+      'ask.answer.started', 'ask.answer.delta', 'ask.answer.completed', 'ask.run.stale', 'ask.run.failed',
       'sync.status', 'sync.complete', 'cache.invalidated', 'today.updated', 'message.created', 'message.edited', 'message.deleted',
     ]
     namedEvents.forEach((type) => source?.addEventListener(type, (event) => handleMessage(event as MessageEvent<string>, type)))
@@ -385,6 +582,7 @@ export function openEventStream<T = unknown>(
       source?.close()
       if (retryTimer) window.clearTimeout(retryTimer)
     },
+    getCursor: () => cursor,
   }
 }
 

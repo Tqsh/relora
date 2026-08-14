@@ -14,19 +14,20 @@ from sqlalchemy.orm import selectinload
 
 from .models import (
     Attachment,
+    AgentSession,
     AskBatch,
     AskRun,
+    AskTraceEvent,
     Chat,
     Evidence,
     HistorySegment,
     Message,
     MessageSource,
-    SearchResult,
     SemanticChunk,
     TodayItem,
     Tombstone,
 )
-from .schemas import Coverage, MessageView, SearchFilters, TimeRange
+from .schemas import Coverage, MessageQueryFilters, MessageView, TimeRange
 from .telegram import TelegramDialog, TelegramMessage
 
 
@@ -367,7 +368,16 @@ async def _invalidate_ask_runs(session: AsyncSession, message_id: int) -> None:
     runs = list((await session.scalars(select(AskRun).where(AskRun.id.in_(run_ids)))).all())
     for run in runs:
         run.status = "stale"
+        run.phase = "stale"
         run.answer = {}
+        run.draft_answer = ""
+        run.artifacts = []
+        if run.session_id:
+            owner = await session.get(AgentSession, run.session_id)
+            if owner:
+                owner.summary_valid = False
+                owner.summary = ""
+                owner.summary_through_turn = 0
         coverage = dict(run.coverage or {})
         limitations = list(coverage.get("limitations") or [])
         notice = "Source messages changed or were deleted; rerun Ask"
@@ -382,6 +392,20 @@ async def _invalidate_ask_runs(session: AsyncSession, message_id: int) -> None:
     for batch in batches:
         batch.findings = []
         batch.status = "stale"
+    trace_rows = list(
+        (
+            await session.scalars(
+                select(AskTraceEvent).where(
+                    AskTraceEvent.run_id.in_(run_ids),
+                    AskTraceEvent.event_type.in_(
+                        ["ask.answer.started", "ask.answer.delta", "ask.answer.completed"]
+                    ),
+                )
+            )
+        ).all()
+    )
+    for trace in trace_rows:
+        trace.payload = {"redacted": True, "reason": "source_stale"}
 
 
 async def _upsert_tombstone(
@@ -587,7 +611,7 @@ async def chat_message_page(
 async def local_search(
     session: AsyncSession,
     query: str,
-    filters: SearchFilters,
+    filters: MessageQueryFilters,
     *,
     limit: int = 200,
 ) -> list[tuple[Message, str, float]]:
@@ -698,38 +722,6 @@ async def local_search(
     )
     found.sort(key=lambda row: scores.get(row[0].id, 0), reverse=True)
     return [(message, title, scores[message.id]) for message, title in found[:limit]]
-
-
-async def persist_search_results(
-    session: AsyncSession,
-    run_id: str,
-    local: list[Message],
-    remote: list[Message],
-) -> None:
-    local_rank = {message.id: index + 1 for index, message in enumerate(local)}
-    remote_rank = {message.id: index + 1 for index, message in enumerate(remote)}
-    all_ids = set(local_rank) | set(remote_rank)
-    existing = {
-        item.message_id: item
-        for item in (
-            await session.scalars(select(SearchResult).where(SearchResult.run_id == run_id))
-        ).all()
-    }
-    for message_id in all_ids:
-        item = existing.get(message_id)
-        if item is None:
-            item = SearchResult(run_id=run_id, message_id=message_id)
-            session.add(item)
-        item.local_rank = local_rank.get(message_id)
-        item.remote_rank = remote_rank.get(message_id)
-        item.origin = "both" if message_id in local_rank and message_id in remote_rank else (
-            "local" if message_id in local_rank else "telegram"
-        )
-        item.rrf_score = sum(
-            1.0 / (60 + rank)
-            for rank in (item.local_rank, item.remote_rank)
-            if rank is not None
-        )
 
 
 async def clear_cache(

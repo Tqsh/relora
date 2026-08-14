@@ -8,7 +8,8 @@ import {
   Menu,
   MessageSquareText,
   MoonStar,
-  Search,
+  Bot,
+  ScrollText,
   Settings,
   Sun,
   X,
@@ -22,7 +23,8 @@ let stream: { close: () => void } | null = null
 
 const items = [
   { to: '/today', label: '今天', caption: '把重要的事带回来', icon: CalendarDays },
-  { to: '/search', label: '搜索与提问', caption: '跨聊天找到答案', icon: Search },
+  { to: '/agent', label: 'Agent', caption: '查询主体与消息', icon: Bot },
+  { to: '/logs', label: '运行日志', caption: '复盘与优化执行', icon: ScrollText },
   { to: '/chats', label: '聊天', caption: '只读浏览消息', icon: MessageSquareText },
 ]
 
@@ -92,7 +94,7 @@ onBeforeUnmount(() => stream?.close())
 
       <div v-if="app.connection === 'offline'" class="offline-banner" role="status">
         <CloudOff :size="17" />
-        <span>Telegram 暂时离线。你仍可浏览缓存和执行本地搜索。</span>
+        <span>Telegram 暂时离线。你仍可浏览已有缓存；Agent 查询可能受限。</span>
       </div>
       <div class="top-actions">
         <span class="connection-pill" :class="`is-${app.connection}`"><i />{{ app.connection === 'online' ? '实时连接' : app.connection === 'connecting' ? '正在连接' : '离线缓存' }}</span>

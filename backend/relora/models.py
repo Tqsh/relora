@@ -242,35 +242,40 @@ class Job(Base, TimestampMixin):
     error: Mapped[str | None] = mapped_column(Text)
 
 
-class SearchRun(Base, TimestampMixin):
-    __tablename__ = "search_runs"
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    query: Mapped[str] = mapped_column(Text)
-    chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
-    filters: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    status: Mapped[str] = mapped_column(String(32), default="local_complete")
-    coverage: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    error: Mapped[str | None] = mapped_column(Text)
-
-
-class SearchResult(Base):
-    __tablename__ = "search_results"
+class AgentSession(Base, TimestampMixin):
+    __tablename__ = "agent_sessions"
     __table_args__ = (
-        UniqueConstraint("run_id", "message_id", name="uq_search_run_message"),
-        Index("ix_search_results_rank", "run_id", "rrf_score"),
+        Index("ix_agent_sessions_admin_activity", "admin_id", "last_activity_at"),
+        Index("ix_agent_sessions_status", "admin_id", "status"),
     )
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("search_runs.id", ondelete="CASCADE"))
-    message_id: Mapped[int] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"))
-    local_rank: Mapped[int | None] = mapped_column(Integer)
-    remote_rank: Mapped[int | None] = mapped_column(Integer)
-    rrf_score: Mapped[float] = mapped_column(default=0.0)
-    origin: Mapped[str] = mapped_column(String(32), default="local")
-
-
-class AskRun(Base, TimestampMixin):
-    __tablename__ = "ask_runs"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id", ondelete="CASCADE"))
+    title: Mapped[str] = mapped_column(String(160))
+    status: Mapped[str] = mapped_column(String(32), default="active")
+    default_chat_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chats.id", ondelete="SET NULL")
+    )
+    default_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    default_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    summary: Mapped[str] = mapped_column(Text, default="")
+    summary_through_turn: Mapped[int] = mapped_column(Integer, default=0)
+    summary_valid: Mapped[bool] = mapped_column(Boolean, default=True)
+    turn_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AgentRun(Base, TimestampMixin):
+    __tablename__ = "ask_runs"
+    __table_args__ = (
+        UniqueConstraint("session_id", "turn_index", name="uq_agent_session_turn"),
+        Index("ix_agent_runs_session_status", "session_id", "status"),
+        Index("ix_agent_runs_started", "started_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    session_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=True
+    )
+    turn_index: Mapped[int] = mapped_column(Integer, default=1)
     question: Mapped[str] = mapped_column(Text)
     chat_id: Mapped[int | None] = mapped_column(ForeignKey("chats.id", ondelete="SET NULL"))
     requested_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -278,11 +283,32 @@ class AskRun(Base, TimestampMixin):
     max_scan_messages: Mapped[int] = mapped_column(Integer, default=5000)
     llm_batch_messages: Mapped[int] = mapped_column(Integer, default=100)
     status: Mapped[str] = mapped_column(String(32), default="queued")
+    # ``status`` remains the public outcome/state used by the legacy Ask API.  Phase
+    # is intentionally separate: it drives the Agent activity UI while a run moves
+    # through planning, retrieval, claim validation, and answer rendering.
+    phase: Mapped[str] = mapped_column(String(32), default="queued")
     answer: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    draft_answer: Mapped[str] = mapped_column(Text, default="")
     coverage: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     remaining_cursor: Mapped[str | None] = mapped_column(String(512))
     scanned_messages: Mapped[int] = mapped_column(Integer, default=0)
+    trace_sequence: Mapped[int] = mapped_column(Integer, default=0)
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    model: Mapped[str] = mapped_column(String(256), default="")
+    agent_version: Mapped[str] = mapped_column(String(32), default="agent-v2")
+    prompt_version: Mapped[str] = mapped_column(String(32), default="prompt-v2")
+    tool_schema_version: Mapped[str] = mapped_column(String(32), default="tools-v2")
+    budget: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    artifacts: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+# Internal compatibility alias while legacy implementation helpers are incrementally
+# retired. Public HTTP schemas and routes use Agent terminology exclusively.
+AskRun = AgentRun
 
 
 class AskBatch(Base, TimestampMixin):
@@ -310,6 +336,95 @@ class Evidence(Base, TimestampMixin):
     quote: Mapped[str] = mapped_column(Text, default="")
     claim_ids: Mapped[list[Any]] = mapped_column(JSON, default=list)
     deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AskToolCall(Base, TimestampMixin):
+    """A sanitized, resumable record of an Agent tool invocation.
+
+    Full Telegram responses and provider reasoning are deliberately not represented
+    by this model.  ``result_summary`` is restricted to safe counters/coverage data;
+    message and chat details are referenced through the evidence tables.
+    """
+
+    __tablename__ = "ask_tool_calls"
+    __table_args__ = (
+        UniqueConstraint("run_id", "call_index", name="uq_ask_tool_call_index"),
+        UniqueConstraint("run_id", "call_id", name="uq_ask_tool_call_id"),
+        Index("ix_ask_tool_calls_status", "run_id", "status"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("ask_runs.id", ondelete="CASCADE"))
+    call_id: Mapped[str] = mapped_column(String(128))
+    call_index: Mapped[int] = mapped_column(Integer)
+    decision_round: Mapped[int] = mapped_column(Integer, default=0)
+    tool_name: Mapped[str] = mapped_column(String(64))
+    arguments: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    arguments_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(32), default="queued")
+    evidence_refs: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    result_summary: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    next_cursor: Mapped[str | None] = mapped_column(String(512))
+    error: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AgentModelCall(Base, TimestampMixin):
+    __tablename__ = "agent_model_calls"
+    __table_args__ = (
+        Index("ix_agent_model_calls_run", "run_id", "call_index"),
+        Index("ix_agent_model_calls_filter", "provider", "model", "status", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("ask_runs.id", ondelete="CASCADE"))
+    call_index: Mapped[int] = mapped_column(Integer)
+    phase: Mapped[str] = mapped_column(String(32))
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    model: Mapped[str] = mapped_column(String(256), default="")
+    status: Mapped[str] = mapped_column(String(32), default="started")
+    finish_reason: Mapped[str | None] = mapped_column(String(64))
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    streaming: Mapped[bool] = mapped_column(Boolean, default=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    error_code: Mapped[str | None] = mapped_column(String(128))
+
+
+class AskTraceEvent(Base):
+    """Durable, user-safe Ask activity emitted over the replayable SSE stream."""
+
+    __tablename__ = "ask_trace_events"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_ask_trace_sequence"),
+        Index("ix_ask_trace_events_replay", "run_id", "sequence"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("ask_runs.id", ondelete="CASCADE"))
+    sequence: Mapped[int] = mapped_column(Integer)
+    event_type: Mapped[str] = mapped_column(String(64))
+    phase: Mapped[str] = mapped_column(String(32), default="queued")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ChatEvidence(Base, TimestampMixin):
+    """A point-in-time chat/profile snapshot used to support an Ask claim."""
+
+    __tablename__ = "chat_evidence"
+    __table_args__ = (
+        UniqueConstraint("run_id", "evidence_ref", name="uq_chat_evidence_ref"),
+        Index("ix_chat_evidence_run_chat", "run_id", "chat_id"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("ask_runs.id", ondelete="CASCADE"))
+    chat_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chats.id", ondelete="SET NULL"), nullable=True
+    )
+    evidence_ref: Mapped[str] = mapped_column(String(128))
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    claim_ids: Mapped[list[Any]] = mapped_column(JSON, default=list)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class TodayItem(Base, TimestampMixin):

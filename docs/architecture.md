@@ -12,8 +12,10 @@ Vue 3 / TypeScript / Vite
 FastAPI, one process and one worker
  ├─ TelegramActor
  ├─ CacheCoverageService
- ├─ FederatedSearchService
- ├─ AskOrchestrator
+ ├─ AgentService
+ │   ├─ persistent sessions and turns
+ │   ├─ get_entity / get_msg native tools
+ │   └─ durable trace and safe run logs
  ├─ TodayService
  └─ DurableJobRunner
             │
@@ -45,30 +47,25 @@ and derived evidence. A minimal tombstone remains so a stale cached copy cannot
 reappear. Cache clearing is different: it removes coverage and permits a future
 remote fetch.
 
-## Search and Ask
+## Persistent Agent
 
-Search returns local FTS results immediately and, while online, runs Telegram
-keyword search in parallel. Results are de-duplicated by account, peer and
-message ID. Remote hits are cached as isolated messages.
+Search and Ask are one Agent product. A session contains immutable turn scope
+snapshots, a compact summary of older valid turns, and the most recent eight
+canonical answers. The model can call only two native read-only functions:
+`get_entity(search|detail)` and `get_msg(search|latest|before|context)`.
 
-A bounded, single-chat Ask fills missing history segments up to the requested
-time boundary or scan budget. An unbounded/global Ask combines cached hybrid
-search with up to three remote keyword probes and must report that coverage is
-best effort. Every run reports its actual range, counts, continuation cursor,
-and limitations.
-
-The LLM sees at most 100 source messages per call and is also capped by its
-token budget. Map batches produce structured findings with evidence IDs;
-reduce batches preserve those original IDs. Model output cannot introduce an
-evidence ID that the server did not supply.
+Every run persists safe progress events, validated evidence references,
+structured artifacts, model-call metrics and sanitized tool logs. Raw reasoning,
+provider payloads and complete tool responses remain in memory only. Final
+rendering starts only after claim evidence has been validated, and SSE can replay
+from a per-run sequence cursor after reconnect.
 
 ## Read-only invariant
 
 The MVP gateway exposes no send, forward, archive, mute, reaction, deletion,
 membership, or read-ack method. Fetching history, running search, opening a
-chat, downloading an attachment, Today, and Ask must not alter Telegram read
+chat, downloading an attachment, Today, and Agent must not alter Telegram read
 state.
 
 Future mutations must use a proposal/confirmation/executor boundary and must
 not be added directly to the AI provider interface.
-

@@ -8,7 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Runtime configuration. Secrets are environment-only by design."""
+    """Environment-backed runtime defaults; UI-managed secrets live separately."""
 
     model_config = SettingsConfigDict(
         env_prefix="RELORA_", env_file=".env", extra="ignore"
@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     telegram_api_id: int | None = None
     telegram_api_hash: str | None = Field(default=None, repr=False)
+    telegram_proxy: str | None = None
     telegram_session_name: str = "telegram"
     remote_search_limit: int = 200
     max_scan_messages: int = 5000

@@ -5,9 +5,9 @@
 
 Relora 把 Telegram 作为完整数据源，把本地 SQLite 作为稀疏、持久的客户端
 缓存。它不会在登录后复制全部历史消息：新消息通过实时更新进入本地；旧消息
-只在浏览、搜索或有范围的 Ask 需要时按页获取并缓存。
+只在浏览或 Agent 工具查询需要时按页获取并缓存。
 
-当前仓库实现的是单用户、单账号、开发期只读 MVP：Today、统一 Search/Ask、
+当前仓库实现的是单用户、单账号、开发期只读 MVP：Today、持久化多会话 Agent、
 只读 Chats 和 Settings。任何读取路径都不会发送消息、转发、归档、静音或标记
 已读。
 
@@ -17,7 +17,8 @@ Relora 把 Telegram 作为完整数据源，把本地 SQLite 作为稀疏、持�
 - 实时缓存新消息；断线后 catch-up；编辑和删除同步失效本地派生数据。
 - 打开聊天加载最新一页，向上滚动时才继续获取历史。
 - 本地 FTS5 与 Telegram 服务端搜索联邦查询，结果去重并展示来源。
-- 有界 Ask 扫描、分批归纳、可继续扫描和逐条原消息证据。
+- 两个原生 Function Call（`get_entity` / `get_msg`）、有界执行、可继续查找和逐条证据。
+- 持久化多轮 session、最近八轮事实记忆、安全摘要、可恢复流式轨迹与独立日志中心。
 - Today 当天窗口、Needs Reply、Important Updates、Files & Links。
 - AI 可选；没有配置 AI 时聊天浏览、Today 规则和全文搜索仍然可用。
 - 本地缓存覆盖范围显式建模，不把孤立搜索结果伪装成完整历史。
@@ -30,7 +31,8 @@ Relora 把 Telegram 作为完整数据源，把本地 SQLite 作为稀疏、持�
 - 开发工具：uv、pnpm。
 
 详细设计见 [架构说明](docs/architecture.md)，数据与部署边界见
-[安全说明](docs/security.md)。
+[安全说明](docs/security.md)，消息加载机制调研见
+[消息加载机制](docs/message-loading.md)。
 
 ## 开发环境
 
@@ -80,8 +82,21 @@ Telegram 登录。后端 API 与 OpenAPI 文档位于 `http://127.0.0.1:8000` �
 
 ## AI 配置
 
-AI 默认关闭。可连接 Ollama 或其他 OpenAI-compatible endpoint；本地
-embedding 是可选依赖。配置前请阅读界面中的数据范围提示，以及 Telegram 的
+AI 默认关闭。可在设置页连接 DeepSeek，也可使用 Ollama 或其他
+OpenAI-compatible endpoint；本地 embedding 是可选依赖。DeepSeek 配置流程为：
+
+1. 在“设置 → AI 与数据”中选择 DeepSeek API。
+2. 选择 `deepseek-v4-flash`（默认）或 `deepseek-v4-pro`，输入 API Key 并保存。
+3. Key 验证通过后，手动打开“启用 Agent 与智能摘要”。
+
+密码框留空会保留已经配置的 Key；替换和清除 Key 都需要显式操作。通过界面
+保存的 DeepSeek Key 以明文写入本机 Relora SQLite 数据库，不会在设置响应中
+回显，也不应进入日志。请只在受信任且启用磁盘加密的设备上使用；如不能接受
+本地明文存储，请继续使用服务端 `.env` 配置。
+
+远程 AI 运行时，回答当前问题所需的候选消息片段、问题文本和证据会发送给所选
+供应商；Telegram Session 和完整数据库不会发送。配置前请阅读界面中的数据
+范围提示，以及 Telegram 的
 [内容许可条款](https://telegram.org/tos/content-licensing) 和
 [API 条款](https://core.telegram.org/api/terms)。个人运行或开源并不自动代表
 满足聊天中其他参与者的内容授权要求。
@@ -117,12 +132,12 @@ uv run python benchmarks/search_benchmark.py
 - `live_update`：连接后收到的新消息。
 - `history_page`：浏览时完整获取的连续历史页。
 - `server_search`：Telegram 关键词搜索命中的孤立消息。
-- `ask_scan`：为有界 Ask 补取的连续历史。
+- `ask_scan`：历史兼容名称；新版 Agent 通过 `get_msg` 补取的连续历史。
 - `today_window`：Today 补取的当天窗口。
 
 只有能够由历史分页链证明连续的内容才会扩展 `history_segments`。Telegram
 搜索命中的单条消息会进入本地 FTS，但不会证明它前后的历史已缓存。所有
-Search/Ask 响应均携带 `Coverage`，说明实际扫描范围、数量、是否完整和限制。
+每轮 Agent 响应均携带 `Coverage`，说明实际扫描范围、数量、是否完整和限制。
 
 ## 项目状态与边界
 

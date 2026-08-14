@@ -11,7 +11,7 @@ from .ai import EmbeddingModel, VectorIndex
 from .database import Database
 from .models import HistorySegment, Message, SemanticChunk
 from .repositories import _attachment_condition, local_search
-from .schemas import SearchFilters
+from .schemas import MessageQueryFilters
 
 
 @dataclass(slots=True)
@@ -204,7 +204,7 @@ class SemanticIndexService:
         self,
         session: AsyncSession,
         query: str,
-        filters: SearchFilters,
+        filters: MessageQueryFilters,
         *,
         limit: int = 200,
         candidate_message_ids: set[int] | None = None,

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 
 class ApiModel(BaseModel):
@@ -87,30 +87,52 @@ class HydrateRequest(ApiModel):
         return self.around_message_id if self.around_message_id is not None else self.message_id
 
 
-class SearchFilters(ApiModel):
-    chat_id: int | None = None
-    sender_id: int | None = None
-    start: datetime | None = None
-    end: datetime | None = None
-    attachment_type: str | None = None
+class AgentSessionCreate(ApiModel):
+    title: str | None = Field(default=None, max_length=160)
+    default_chat_id: int | None = None
+    default_start: datetime | None = None
+    default_end: datetime | None = None
+
+    @field_validator("default_end")
+    @classmethod
+    def validate_default_range(cls, value: datetime | None, info):  # type: ignore[no-untyped-def]
+        start = info.data.get("default_start")
+        if value and start and value < start:
+            raise ValueError("default_end must not precede default_start")
+        return value
 
 
-class SearchRequest(ApiModel):
-    query: str = Field(min_length=1, max_length=512)
-    filters: SearchFilters = Field(default_factory=SearchFilters)
-    remote_limit: int | None = Field(default=None, ge=1, le=1000)
+class AgentSessionPatch(ApiModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    status: Literal["active", "archived"] | None = None
+    default_chat_id: int | None = None
+    default_start: datetime | None = None
+    default_end: datetime | None = None
+
+    @field_validator("default_end")
+    @classmethod
+    def validate_default_range(cls, value: datetime | None, info):  # type: ignore[no-untyped-def]
+        start = info.data.get("default_start")
+        if value and start and value < start:
+            raise ValueError("default_end must not precede default_start")
+        return value
 
 
-class SearchRunView(ApiModel):
+class AgentSessionView(ApiModel):
     id: str
-    query: str
-    status: str
-    results: list[MessageView]
-    coverage: Coverage
-    error: str | None = None
+    title: str
+    status: Literal["active", "archived"]
+    default_chat_id: int | None = None
+    default_start: datetime | None = None
+    default_end: datetime | None = None
+    summary_through_turn: int = 0
+    turn_count: int = 0
+    last_activity_at: datetime
+    created_at: datetime
+    updated_at: datetime
 
 
-class AskRequest(ApiModel):
+class AgentTurnCreate(ApiModel):
     question: str = Field(min_length=1, max_length=4000)
     chat_id: int | None = None
     start: datetime | None = None
@@ -118,9 +140,27 @@ class AskRequest(ApiModel):
     max_scan_messages: int | None = Field(default=None, ge=1, le=50000)
     llm_batch_messages: int | None = Field(default=None, ge=1, le=100)
 
+    @field_validator("end")
+    @classmethod
+    def validate_range(cls, value: datetime | None, info):  # type: ignore[no-untyped-def]
+        start = info.data.get("start")
+        if value and start and value < start:
+            raise ValueError("end must not precede start")
+        return value
+
+
+class MessageQueryFilters(ApiModel):
+    chat_id: int | None = None
+    sender_id: int | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    attachment_type: str | None = None
+
 
 class EvidenceView(ApiModel):
+    kind: Literal["message"] = "message"
     id: int
+    evidence_ref: str = ""
     message_id: int
     quote: str
     claim_ids: list[Any]
@@ -128,15 +168,114 @@ class EvidenceView(ApiModel):
     telegram_revision: int
     message: MessageView | None = None
 
+    def model_post_init(self, _context: Any) -> None:
+        if not self.evidence_ref:
+            # Agent citations refer to the stable local Message ID, not the
+            # run-specific Evidence row ID.
+            self.evidence_ref = f"message:{self.message_id}"
 
-class AskRunView(ApiModel):
+
+class ChatEvidenceView(ApiModel):
+    kind: Literal["chat"] = "chat"
+    id: int
+    evidence_ref: str = ""
+    chat_id: int | None = None
+    title: str = ""
+    snapshot: dict[str, Any] = Field(default_factory=dict)
+    claim_ids: list[Any] = Field(default_factory=list)
+    stale: bool = False
+    observed_at: datetime
+
+    def model_post_init(self, _context: Any) -> None:
+        if not self.evidence_ref:
+            self.evidence_ref = f"chat:{self.id}"
+        if not self.title:
+            self.title = str(self.snapshot.get("title") or "")
+
+
+AskEvidenceView = Annotated[
+    EvidenceView | ChatEvidenceView,
+    Field(discriminator="kind"),
+]
+
+
+class AgentToolCallView(ApiModel):
+    id: int
+    call_id: str
+    call_index: int
+    decision_round: int = 0
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: str
+    evidence_refs: list[str] = Field(default_factory=list)
+    result_summary: dict[str, Any] = Field(default_factory=dict)
+    next_cursor: str | None = None
+    error: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class AgentTraceEventView(ApiModel):
+    v: Literal[1] = 1
+    run_id: str
+    seq: int
+    type: str
+    phase: str
+    at: datetime
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentRunView(ApiModel):
     id: str
+    session_id: str
+    turn_index: int
     question: str
     status: str
+    phase: str = "queued"
     answer: dict[str, Any]
+    draft_answer: str = ""
     coverage: Coverage
-    evidence: list[EvidenceView] = Field(default_factory=list)
+    evidence: list[AskEvidenceView] = Field(default_factory=list)
+    activities: list[AgentTraceEventView] = Field(default_factory=list)
+    trace_sequence: int = 0
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    provider: str = ""
+    model: str = ""
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+
+
+class AgentLogListItem(ApiModel):
+    run_id: str
+    session_id: str
+    turn_index: int
+    question: str
+    answer: str = ""
+    status: str
+    provider: str = ""
+    model: str = ""
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    duration_ms: int | None = None
+    tool_calls: int = 0
+    model_calls: int = 0
+    error: str | None = None
+
+
+class AgentLogDetail(ApiModel):
+    run: AgentRunView
+    tools: list[AgentToolCallView] = Field(default_factory=list)
+    model_calls: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# Private compatibility names for implementation helpers. They are not exposed by
+# legacy HTTP routes.
+AskRequest = AgentTurnCreate
+AskRunView = AgentRunView
+AskToolCallView = AgentToolCallView
+AskTraceEventView = AgentTraceEventView
 
 
 class SetupAdminRequest(ApiModel):
@@ -191,10 +330,20 @@ class UiSettingsPatch(ApiModel):
     llm_batch_messages: int | None = Field(default=None, ge=1, le=100)
     cache_limit_bytes: int | None = Field(default=None, ge=0)
     ai_enabled: bool | None = None
-    ai_provider: Literal["disabled", "ollama", "openai-compatible"] | None = None
+    ai_provider: Literal["disabled", "ollama", "openai-compatible", "deepseek"] | None = None
     ai_model: str | None = Field(default=None, max_length=256)
+    # Write-only. The settings response deliberately exposes only a configured bit.
+    ai_api_key: SecretStr | None = None
+    clear_ai_api_key: bool | None = None
     embedding_provider: Literal[
         "disabled", "fastembed", "ollama", "openai-compatible"
     ] | None = None
     embedding_model: str | None = Field(default=None, max_length=256)
     today_sources: list[int] | None = None
+
+    @field_validator("ai_api_key", mode="before")
+    @classmethod
+    def empty_api_key_is_omitted(cls, value):  # type: ignore[no-untyped-def]
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value.strip() if isinstance(value, str) else value

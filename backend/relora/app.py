@@ -24,7 +24,7 @@ from .database import Database, ensure_data_dirs
 from .events import EventBroker
 from .jobs import DurableJobRunner
 from .models import AppSetting
-from .services import AskOrchestrator, FederatedSearchService, TelegramSyncService, TodayService
+from .services import AgentService, TelegramSyncService, TodayService
 from .semantic import SemanticIndexService
 from .telegram import OfflineTelegramGateway, TelegramGateway, TelethonActor
 
@@ -44,7 +44,6 @@ def create_app(
     embedding_model = embedding_model or _embedding_model(settings)
     semantic = SemanticIndexService(database, embedding_model, user_enabled=False)
     sync = TelegramSyncService(database, gateway, events, semantic)
-    search = FederatedSearchService(database, gateway, events, settings)
     injected_chat_model = chat_model is not None
     initial_chat_model = chat_model or _chat_model(settings)
     initial_model_name = settings.ai_chat_model
@@ -65,7 +64,7 @@ def create_app(
         ),
         base_url=settings.ai_base_url,
     )
-    ask = AskOrchestrator(
+    agent = AgentService(
         database,
         gateway,
         events,
@@ -124,7 +123,7 @@ def create_app(
             )
         effective_ai_enabled = ai_enabled and chat_models.configured
         semantic.set_enabled(ai_enabled)
-        ask.set_ai_enabled(effective_ai_enabled)
+        agent.set_ai_enabled(effective_ai_enabled)
         today.set_ai_enabled(effective_ai_enabled)
         await jobs.start()
         # Existing caches can be large and FastEmbed may need a cold model load. Keep
@@ -137,8 +136,7 @@ def create_app(
                 job_id=f"semantic-rebuild:{semantic.model_name or 'disabled'}",
                 rerun_complete=True,
             )
-        await search.recover()
-        await ask.recover()
+        await agent.recover()
         try:
             await sync.start()
             status = await gateway.status()
@@ -155,8 +153,7 @@ def create_app(
             traceback.print_exc()
             app.state.sync_start_error = type(exc).__name__
         yield
-        await search.stop()
-        await ask.stop()
+        await agent.stop()
         await jobs.stop()
         await sync.stop()
         await database.close()
@@ -173,10 +170,9 @@ def create_app(
     app.state.events = events
     app.state.semantic = semantic
     app.state.sync = sync
-    app.state.search = search
     app.state.chat_models = chat_models
     app.state.settings_update_lock = asyncio.Lock()
-    app.state.ask = ask
+    app.state.agent = agent
     app.state.today = today
     app.state.jobs = jobs
     app.state.sync_start_error = None
@@ -202,6 +198,7 @@ def _gateway(settings: Settings) -> TelegramGateway:
         settings.telegram_api_id,
         settings.telegram_api_hash,
         settings.telegram_session_path,
+        settings.telegram_proxy,
     )
 
 

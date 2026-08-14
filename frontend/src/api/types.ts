@@ -86,32 +86,8 @@ export interface CursorPage<T> {
   coverage: Coverage
 }
 
-export interface SearchFilters {
-  chat_id?: string | null
-  start?: string | null
-  end?: string | null
-  attachment_type?: string | null
-  remote_limit?: number
-}
-
-export interface SearchResult {
-  id: string
-  message: Message
-  score?: number
-  origin: 'local' | 'telegram' | 'both'
-  highlights?: string[]
-}
-
-export interface SearchRun {
-  id: string
-  status: 'queued' | 'running' | 'completed' | 'failed' | string
-  query: string
-  results: SearchResult[]
-  coverage: Coverage
-  error?: string | null
-}
-
-export interface EvidenceRef {
+export interface MessageEvidenceRef {
+  kind: 'message'
   id: string
   message_id: string
   chat_id: string
@@ -122,22 +98,137 @@ export interface EvidenceRef {
   deleted?: boolean
 }
 
+export interface ChatEvidenceRef {
+  kind: 'chat'
+  id: string
+  chat_id: string
+  chat_title: string
+  title: string
+  username?: string | null
+  description?: string | null
+  participant_count?: number | null
+  peer_kind?: string | null
+  observed_at: string
+  stale?: boolean
+  snapshot: Record<string, unknown>
+}
+
+export type EvidenceRef = MessageEvidenceRef | ChatEvidenceRef
+
+export type AskPhase = 'queued' | 'planning' | 'retrieving' | 'verifying' | 'answering' | 'completed' | 'partial' | 'failed' | 'stale' | string
+
+interface AskActivityBase {
+  id: string
+  seq: number
+  at: string
+}
+
+export interface AskPhaseActivity extends AskActivityBase {
+  kind: 'phase'
+  phase: AskPhase
+  label: string
+}
+
+export interface AskReasoningActivity extends AskActivityBase {
+  kind: 'reasoning'
+  summary: string
+}
+
+export interface AskToolActivity extends AskActivityBase {
+  kind: 'tool'
+  call_id: string
+  tool_name: string
+  label: string
+  status: 'running' | 'completed' | 'failed'
+  safe_arguments: Record<string, unknown>
+  result_count?: number | null
+  duration_ms?: number | null
+  truncated?: boolean
+  evidence_ids: string[]
+  error?: string | null
+}
+
+export interface AskNoticeActivity extends AskActivityBase {
+  kind: 'notice'
+  tone: 'info' | 'warning' | 'error'
+  message: string
+}
+
+export type AskActivity = AskPhaseActivity | AskReasoningActivity | AskToolActivity | AskNoticeActivity
+
 export interface Claim {
   id: string
   text: string
   evidence_ids: string[]
 }
 
-export interface AskRun {
+export interface AgentArtifact {
+  kind: 'entity' | 'message'
+  evidence_ref: string
+  chat_id?: string
+  title?: string
+  username?: string | null
+  sender_name?: string
+  sent_at?: string
+  text?: string
+  media_kind?: string | null
+  [key: string]: unknown
+}
+
+export interface AgentRun {
   id: string
+  session_id: string
+  turn_index: number
   status: 'queued' | 'hydrating' | 'indexing' | 'answering' | 'completed' | 'partial' | 'failed' | string
+  phase: AskPhase
   question: string
   answer?: string | null
+  draft_answer: string
   claims: Claim[]
   evidence: EvidenceRef[]
+  activities: AskActivity[]
+  trace_sequence: number
+  artifacts: AgentArtifact[]
+  provider: string
+  model: string
+  started_at?: string | null
+  completed_at?: string | null
+  metrics: Record<string, unknown>
+  streaming_unavailable?: boolean
   coverage: Coverage
   progress?: number
   progress_label?: string
+  error?: string | null
+}
+
+export interface AgentSession {
+  id: string
+  title: string
+  status: 'active' | 'archived'
+  default_chat_id?: string | null
+  default_start?: string | null
+  default_end?: string | null
+  summary_through_turn: number
+  turn_count: number
+  last_activity_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AgentLogItem {
+  run_id: string
+  session_id: string
+  turn_index: number
+  question: string
+  answer: string
+  status: string
+  provider: string
+  model: string
+  started_at?: string | null
+  completed_at?: string | null
+  duration_ms?: number | null
+  tool_calls: number
+  model_calls: number
   error?: string | null
 }
 
@@ -176,6 +267,11 @@ export interface SyncStatus {
   detail?: string | null
 }
 
+export type AiProvider = 'disabled' | 'ollama' | 'openai-compatible' | 'deepseek'
+export type DeepSeekModel = 'deepseek-v4-flash' | 'deepseek-v4-pro'
+export type EmbeddingProvider = 'disabled' | 'fastembed' | 'ollama' | 'openai-compatible'
+
+/** Settings returned by the API. Secrets are represented only by configured flags. */
 export interface AppSettings {
   theme: ThemeMode
   today_include_muted: boolean
@@ -186,18 +282,65 @@ export interface AppSettings {
   llm_batch_messages: number
   cache_limit_bytes: number
   ai_enabled: boolean
-  ai_provider: 'disabled' | 'ollama' | 'openai-compatible' | string
+  ai_provider: AiProvider
   ai_model?: string | null
-  embedding_provider?: string | null
+  embedding_provider?: EmbeddingProvider | null
+  embedding_model?: string | null
+  ai_configured: boolean
+  ai_api_key_configured: boolean
   restart_required?: boolean
   restart_required_fields?: string[]
   settings_note?: string
 }
 
+/** Settings accepted by PATCH /settings. API keys are write-only and never returned. */
+export interface AppSettingsUpdate {
+  theme?: ThemeMode
+  today_include_muted?: boolean
+  today_include_archived?: boolean
+  today_sources?: number[]
+  remote_search_limit?: number
+  max_scan_messages?: number
+  llm_batch_messages?: number
+  cache_limit_bytes?: number
+  ai_enabled?: boolean
+  ai_provider?: AiProvider
+  ai_model?: string | null
+  embedding_provider?: EmbeddingProvider | null
+  embedding_model?: string | null
+  ai_api_key?: string
+  clear_ai_api_key?: boolean
+}
+
 export interface EventEnvelope<T = unknown> {
   type: string
   data: T
+  v?: number
+  run_id?: string
+  seq?: number
+  phase?: string
   at?: string
+}
+
+export interface AskTraceEvent<T extends Record<string, unknown> = Record<string, unknown>> extends EventEnvelope<T> {
+  v: 1
+  run_id: string
+  seq: number
+  phase: AskPhase
+  at: string
+  type:
+    | 'ask.run.started'
+    | 'ask.phase.changed'
+    | 'ask.reasoning.summary'
+    | 'ask.tool.started'
+    | 'ask.tool.completed'
+    | 'ask.tool.failed'
+    | 'ask.answer.started'
+    | 'ask.answer.delta'
+    | 'ask.answer.completed'
+    | 'ask.run.stale'
+    | 'ask.run.failed'
+    | string
 }
 
 export const emptyCoverage = (mode = 'cache'): Coverage => ({
