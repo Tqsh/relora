@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from dataclasses import asdict
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -649,15 +649,6 @@ async def export_agent_log(
     )
 
 
-@router.get("/today")
-async def today(
-    request: Request,
-    _admin=Depends(current_admin),
-    day: date | None = Query(default=None),
-) -> dict[str, Any]:
-    return await request.app.state.today.build(day)
-
-
 @router.get("/settings")
 async def public_settings(request: Request, _admin=Depends(current_admin)) -> dict[str, Any]:
     settings = request.app.state.settings
@@ -694,8 +685,6 @@ async def public_settings(request: Request, _admin=Depends(current_admin)) -> di
         restart_fields.append("embedding_model")
     return {
         "theme": ui.get("theme", "system"),
-        "today_include_muted": ui.get("today_include_muted", False),
-        "today_include_archived": ui.get("today_include_archived", False),
         "remote_search_limit": ui.get("remote_search_limit", settings.remote_search_limit),
         "max_scan_messages": ui.get("max_scan_messages", settings.max_scan_messages),
         "llm_batch_messages": ui.get("llm_batch_messages", settings.llm_batch_messages),
@@ -709,7 +698,6 @@ async def public_settings(request: Request, _admin=Depends(current_admin)) -> di
         "ai_model": runtime_model,
         "embedding_provider": configured_embedding_provider,
         "embedding_model": configured_embedding_model,
-        "today_sources": ui.get("today_sources", []),
         "ai": {
             "provider": runtime_provider,
             "configured": runtime_configured,
@@ -943,7 +931,6 @@ async def _update_settings_locked(
     effective_ai_enabled = candidate_ai_enabled and manager.configured
     request.app.state.semantic.set_enabled(candidate_ai_enabled)
     request.app.state.agent.set_ai_enabled(effective_ai_enabled)
-    request.app.state.today.set_ai_enabled(effective_ai_enabled)
     if payload.ai_enabled is not None or runtime_changed:
         if candidate_ai_enabled:
             try:

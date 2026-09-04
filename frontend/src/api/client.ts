@@ -401,9 +401,6 @@ const normalizeSettings = (wire: Record<string, unknown>): AppSettings => {
   const ai = wire.ai && typeof wire.ai === 'object' ? wire.ai as Record<string, unknown> : {}
   return {
     theme: wire.theme === 'light' || wire.theme === 'dark' ? wire.theme : 'system',
-    today_include_muted: Boolean(wire.today_include_muted),
-    today_include_archived: Boolean(wire.today_include_archived),
-    today_sources: Array.isArray(wire.today_sources) ? wire.today_sources.map(Number).filter(Number.isFinite) : [],
     remote_search_limit: Number(wire.remote_search_limit ?? 200),
     max_scan_messages: Number(wire.max_scan_messages ?? 5000),
     llm_batch_messages: Number(wire.llm_batch_messages ?? 100),
@@ -563,7 +560,7 @@ export function openEventStream<T = unknown>(
       'ask.run.started', 'ask.phase.changed', 'ask.reasoning.summary',
       'ask.tool.started', 'ask.tool.completed', 'ask.tool.failed',
       'ask.answer.started', 'ask.answer.delta', 'ask.answer.completed', 'ask.run.stale', 'ask.run.failed',
-      'sync.status', 'sync.complete', 'cache.invalidated', 'today.updated', 'message.created', 'message.edited', 'message.deleted',
+      'sync.status', 'sync.complete', 'cache.invalidated', 'message.created', 'message.edited', 'message.deleted',
     ]
     namedEvents.forEach((type) => source?.addEventListener(type, (event) => handleMessage(event as MessageEvent<string>, type)))
     source.onerror = () => {

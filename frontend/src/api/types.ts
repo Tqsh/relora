@@ -274,9 +274,6 @@ export type EmbeddingProvider = 'disabled' | 'fastembed' | 'ollama' | 'openai-co
 /** Settings returned by the API. Secrets are represented only by configured flags. */
 export interface AppSettings {
   theme: ThemeMode
-  today_include_muted: boolean
-  today_include_archived: boolean
-  today_sources: number[]
   remote_search_limit: number
   max_scan_messages: number
   llm_batch_messages: number
@@ -296,9 +293,6 @@ export interface AppSettings {
 /** Settings accepted by PATCH /settings. API keys are write-only and never returned. */
 export interface AppSettingsUpdate {
   theme?: ThemeMode
-  today_include_muted?: boolean
-  today_include_archived?: boolean
-  today_sources?: number[]
   remote_search_limit?: number
   max_scan_messages?: number
   llm_batch_messages?: number

@@ -63,7 +63,7 @@ async function verifyPassword() {
 
 async function finish() {
   await app.bootstrap()
-  router.replace('/today')
+  router.replace('/chats')
 }
 </script>
 
@@ -166,7 +166,7 @@ async function finish() {
         <p class="step-label">设置完成</p>
         <h2>你的工作台已准备好</h2>
         <p class="auth-description">Relora 将从现在开始保存新消息。历史内容会在你浏览、搜索或提问时按需载入。</p>
-        <button class="button button--primary button--wide" @click="finish">进入今天 <ArrowRight :size="17" /></button>
+        <button class="button button--primary button--wide" @click="finish">进入聊天 <ArrowRight :size="17" /></button>
       </div>
     </section>
   </main>

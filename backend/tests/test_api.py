@@ -203,7 +203,6 @@ async def test_deepseek_key_is_write_only_verified_and_requires_two_step_enable(
     assert enabled.json()["ai_enabled"] is True
     assert enabled.json()["ai"]["enabled"] is True
     assert app.state.agent.ai_enabled is True
-    assert app.state.today.ai_enabled is True
 
     replacement = "sk-deepseek-replacement"
     replaced = await client.patch(
@@ -240,7 +239,6 @@ async def test_deepseek_key_is_write_only_verified_and_requires_two_step_enable(
     assert secret not in cleared.text
     assert manager.provider == "disabled"
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
     async with app.state.database.sessions() as session:
         assert await session.get(AppSetting, "ai.deepseek") is None
         ui = await session.get(AppSetting, "ui")
@@ -301,7 +299,6 @@ async def test_enabling_ai_without_a_configured_chat_provider_is_rejected(
     client, _ = authed_client
     app.state.chat_models.configure("disabled")
     app.state.agent.set_ai_enabled(False)
-    app.state.today.set_ai_enabled(False)
     response = await client.patch("/api/v1/settings", json={"ai_enabled": True})
     assert response.status_code == 422, response.text
     assert app.state.chat_models.configured is False
@@ -334,7 +331,6 @@ async def test_deepseek_configuration_is_restored_from_database_after_restart(
         assert runtime.model_name == "deepseek-v4-flash"
         assert runtime.configured is True
         assert restarted.state.agent.ai_enabled is False
-        assert restarted.state.today.ai_enabled is False
 
 
 async def test_settings_secret_write_requires_csrf(app, authed_client):
@@ -358,7 +354,6 @@ async def test_switching_enabled_provider_to_deepseek_requires_fresh_consent(
     manager = app.state.chat_models
     manager.configure("ollama", "qwen3:8b", base_url="http://127.0.0.1:11434/v1")
     app.state.agent.set_ai_enabled(True)
-    app.state.today.set_ai_enabled(True)
     async with app.state.database.sessions() as session:
         session.add(
             AppSetting(
@@ -387,7 +382,6 @@ async def test_switching_enabled_provider_to_deepseek_requires_fresh_consent(
     assert value["ai_enabled"] is False
     assert value["ai"]["enabled"] is False
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
 
 
 async def test_switching_to_stored_deepseek_key_always_requires_fresh_consent(
@@ -397,7 +391,6 @@ async def test_switching_to_stored_deepseek_key_always_requires_fresh_consent(
     manager = app.state.chat_models
     manager.configure("ollama", "qwen3:8b", base_url="http://127.0.0.1:11434/v1")
     app.state.agent.set_ai_enabled(True)
-    app.state.today.set_ai_enabled(True)
     stored_key = "sk-deepseek-already-stored"
     async with app.state.database.sessions() as session:
         session.add_all(
@@ -454,7 +447,6 @@ async def test_switching_to_stored_deepseek_key_always_requires_fresh_consent(
     assert stored_key not in switched.text
     assert validated == [(stored_key, "deepseek-v4-flash")]
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
 
 
 async def test_settings_commit_failure_rolls_back_without_leaking_or_switching_runtime(
@@ -569,7 +561,6 @@ async def test_semantic_enqueue_failure_does_not_mask_committed_settings(
     assert runtime.configured is True
     assert runtime.model.api_key == replacement_key
     assert app.state.agent.ai_enabled is True
-    assert app.state.today.ai_enabled is True
 
     async with app.state.database.sessions() as session:
         secret_row = await session.get(AppSetting, "ai.deepseek")
@@ -662,7 +653,6 @@ async def test_concurrent_settings_updates_serialize_validation_commit_and_runti
     assert runtime.model_name == "deepseek-v4-pro"
     assert runtime.configured is True
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
 
     current = await client.get("/api/v1/settings")
     assert current.status_code == 200
@@ -768,7 +758,6 @@ async def test_startup_never_uses_cross_provider_environment_key_for_deepseek(
         assert runtime.configured is False
         assert getattr(runtime.model, "api_key", None) is None
         assert application.state.agent.ai_enabled is False
-        assert application.state.today.ai_enabled is False
 
 
 async def test_environment_deepseek_key_never_reaches_openai_compatible_runtime(
@@ -848,7 +837,6 @@ async def test_startup_never_uses_deepseek_environment_key_for_openai_compatible
         assert runtime.configured is True
         assert getattr(runtime.model, "api_key", None) is None
         assert application.state.agent.ai_enabled is True
-        assert application.state.today.ai_enabled is True
 
 
 async def test_replacing_deepseek_key_or_model_requires_fresh_consent(
@@ -875,7 +863,6 @@ async def test_replacing_deepseek_key_or_model_requires_fresh_consent(
     assert replaced.status_code == 200, replaced.text
     assert replaced.json()["ai_enabled"] is False
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
 
     reenabled = await client.patch("/api/v1/settings", json={"ai_enabled": True})
     assert reenabled.status_code == 200, reenabled.text
@@ -886,7 +873,13 @@ async def test_replacing_deepseek_key_or_model_requires_fresh_consent(
     assert model_changed.json()["ai_model"] == "deepseek-v4-pro"
     assert model_changed.json()["ai_enabled"] is False
     assert app.state.agent.ai_enabled is False
-    assert app.state.today.ai_enabled is False
+
+
+async def test_today_feature_is_not_registered(app, authed_client):
+    client, _ = authed_client
+    assert not hasattr(app.state, "today")
+    response = await client.get("/api/v1/today")
+    assert response.status_code == 404
 
 
 @pytest.mark.skip(

@@ -6,6 +6,9 @@
 > 相关代码：`backend/relora/telegram.py`、`backend/relora/services.py`、
 > `backend/relora/repositories.py`、`frontend/src/views/ChatsView.vue`。
 
+> 当前状态：Today 工作台已从前端入口和后端启动链路中停用。以下 Today 内容仅保留
+> 为历史设计记录，不代表当前运行时行为。
+
 ## 一、Telegram 官方（协议层）的加载机制
 
 Telegram 客户端（官方 App、TDlib、Telethon）底层都是同一个 MTProto 协议，
@@ -119,8 +122,8 @@ Telethon 事件: NewMessage / MessageEdited / MessageDeleted
 hydrate，等于把 200 个聊天的 getHistory 串行跑一遍，首次打开 Today 会
 阻塞数十秒到数分钟。
 
-当前处理：`_refresh_window` 中的逐对话 hydrate 循环已**临时屏蔽**
-（cache-only 模式），Today 只读本地缓存，首屏秒开。
+当前处理：Today 已整体停用。应用默认进入 Chats，后端不初始化或挂载
+`TodayService`，因此启动阶段不会触发 Today 查询或窗口构建。
 
 推荐的长期方案（对应官方"先缓存、后增量"模式）：
 

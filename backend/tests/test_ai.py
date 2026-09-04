@@ -397,7 +397,6 @@ async def test_startup_does_not_activate_ai_when_legacy_consent_has_no_provider(
     async with LifespanManager(application):
         assert application.state.chat_models.configured is False
         assert application.state.agent.ai_enabled is False
-        assert application.state.today.ai_enabled is False
 
 
 async def test_settings_persist_and_hot_switch_deepseek_without_returning_key(
@@ -442,7 +441,6 @@ async def test_settings_persist_and_hot_switch_deepseek_without_returning_key(
             assert enabled.status_code == 200, enabled.text
             assert enabled.json()["ai_enabled"] is True
             assert application.state.agent.ai_enabled is True
-            assert application.state.today.ai_enabled is True
 
             cleared = await client.patch(
                 "/api/v1/settings", json={"clear_ai_api_key": True}
@@ -600,7 +598,6 @@ async def test_saved_deepseek_configuration_serves_ask_without_restart(
 
     assert result["answer"]["answer"] == "DeepSeek hot-switch answer"
     assert application.state.agent.models is manager
-    assert application.state.today.models is manager
     assert any(request.url.path == "/models" for request in requests)
     assert any(request.url.path == "/chat/completions" for request in requests)
     serialized = json.dumps(result, ensure_ascii=False)

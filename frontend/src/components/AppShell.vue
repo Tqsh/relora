@@ -2,7 +2,6 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import {
-  CalendarDays,
   CircleHelp,
   CloudOff,
   Menu,
@@ -22,7 +21,6 @@ const route = useRoute()
 let stream: { close: () => void } | null = null
 
 const items = [
-  { to: '/today', label: '今天', caption: '把重要的事带回来', icon: CalendarDays },
   { to: '/agent', label: 'Agent', caption: '查询主体与消息', icon: Bot },
   { to: '/logs', label: '运行日志', caption: '复盘与优化执行', icon: ScrollText },
   { to: '/chats', label: '聊天', caption: '只读浏览消息', icon: MessageSquareText },

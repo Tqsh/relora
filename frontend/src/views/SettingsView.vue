@@ -2,11 +2,10 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRouter } from 'vue-router'
-import { AlertTriangle, Bot, Brush, Check, ChevronRight, CircleHelp, CloudOff, Database, HardDrive, KeyRound, Link, LockKeyhole, LogOut, MessageCircle, RefreshCw, Save, ShieldCheck, Sparkles, Trash2, Wifi } from 'lucide-vue-next'
+import { AlertTriangle, Bot, Brush, Check, ChevronRight, CircleHelp, CloudOff, Database, HardDrive, KeyRound, LockKeyhole, LogOut, MessageCircle, RefreshCw, Save, ShieldCheck, Sparkles, Trash2, Wifi } from 'lucide-vue-next'
 import { api } from '@/api/client'
-import type { AiProvider, AppSettings, AppSettingsUpdate, Chat, DeepSeekModel, EmbeddingProvider, ThemeMode } from '@/api/types'
+import type { AiProvider, AppSettings, AppSettingsUpdate, DeepSeekModel, EmbeddingProvider, ThemeMode } from '@/api/types'
 import { useAppStore } from '@/stores/app'
-import ToggleRow from '@/components/ToggleRow.vue'
 
 const app = useAppStore()
 const router = useRouter()
@@ -14,14 +13,11 @@ const queryClient = useQueryClient()
 const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings })
 const syncQuery = useQuery({ queryKey: ['sync-status'], queryFn: api.getSyncStatus, refetchInterval: 15_000 })
 const telegramQuery = useQuery({ queryKey: ['telegram-status'], queryFn: api.telegramStatus })
-const chatsQuery = useQuery({ queryKey: ['chats', 'settings-sources'], queryFn: () => api.getChats(undefined, 200) })
 const telegramStatus = computed(() => telegramQuery.data.value)
 const syncStatus = computed(() => syncQuery.data.value)
-const sourceChats = computed<Chat[]>(() => (chatsQuery.data.value?.items ?? []).filter((chat) => chat.kind !== 'bot' && ['group', 'channel'].includes(chat.kind)))
 const section = ref('connection')
 const saved = ref(false)
 const showClear = ref(false)
-const showSources = ref(false)
 const clearPhrase = ref('')
 const clearAttachmentsOnly = ref(false)
 const clearing = ref(false)
@@ -40,9 +36,6 @@ const deepSeekModels: Array<{ value: DeepSeekModel; label: string }> = [
 
 interface SettingsForm {
   theme: ThemeMode
-  today_include_muted: boolean
-  today_include_archived: boolean
-  today_sources: number[]
   remote_search_limit: number
   max_scan_messages: number
   llm_batch_messages: number
@@ -54,16 +47,13 @@ interface SettingsForm {
 }
 
 const form = reactive<SettingsForm>({
-  theme: app.theme, today_include_muted: false, today_include_archived: false, today_sources: [], remote_search_limit: 200,
+  theme: app.theme, remote_search_limit: 200,
   max_scan_messages: 5000, llm_batch_messages: 100, cache_limit_bytes: 2 * 1024 ** 3, ai_enabled: false, ai_provider: 'disabled', ai_model: '', embedding_provider: 'fastembed',
 })
 
 function applySettings(value: AppSettings) {
   Object.assign(form, {
     theme: value.theme,
-    today_include_muted: value.today_include_muted,
-    today_include_archived: value.today_include_archived,
-    today_sources: value.today_sources,
     remote_search_limit: value.remote_search_limit,
     max_scan_messages: value.max_scan_messages,
     llm_batch_messages: value.llm_batch_messages,
@@ -155,9 +145,6 @@ function markApiKeyForClearing() {
 function buildSettingsUpdate(): AppSettingsUpdate {
   const payload: AppSettingsUpdate = {
     theme: form.theme,
-    today_include_muted: form.today_include_muted,
-    today_include_archived: form.today_include_archived,
-    today_sources: form.today_sources,
     remote_search_limit: form.remote_search_limit,
     max_scan_messages: form.max_scan_messages,
     llm_batch_messages: form.llm_batch_messages,
@@ -239,20 +226,13 @@ const nav = [
           </div>
           <div class="settings-group">
             <div class="setting-row"><div class="setting-icon"><RefreshCw :size="18" /></div><div><strong>同步状态</strong><p>只接收新消息及按需载入的历史，不进行全量回填。</p><small>上次同步：{{ datetime(syncStatus?.last_synced_at) }}</small></div><button class="button button--secondary" :disabled="syncStatus?.state === 'syncing'" @click="api.retrySync().then(() => syncQuery.refetch())">{{ syncStatus?.state === 'syncing' ? '同步中…' : '立即重试' }}</button></div>
-            <div class="setting-row"><div class="setting-icon"><Link :size="18" /></div><div><strong>Today 关注源</strong><p>首次默认包括未静音的置顶群组与频道。</p></div><button class="button button--text" type="button" @click="showSources = !showSources">管理 {{ form.today_sources.length }} 个来源 <ChevronRight :size="15" /></button></div>
-            <div v-if="showSources" class="source-picker">
-              <label v-for="chat in sourceChats" :key="chat.id"><input v-model="form.today_sources" type="checkbox" :value="Number(chat.id)"><span><strong>{{ chat.title }}</strong><small>{{ chat.kind === 'channel' ? '频道' : '群组' }}{{ chat.muted ? ' · 已静音' : '' }}{{ chat.archived ? ' · 已归档' : '' }}</small></span></label>
-              <p v-if="!sourceChats.length">还没有可选择的群组或频道；连接 Telegram 后刷新此页。</p>
-            </div>
-            <ToggleRow v-model="form.today_include_muted" title="在 Today 中包含静音聊天" description="静音聊天仍会缓存实时消息；此选项只改变 Today 的展示。" />
-            <ToggleRow v-model="form.today_include_archived" title="在 Today 中包含归档聊天" description="默认隐藏归档聊天中的更新。" />
           </div>
           <div class="readonly-notice"><LockKeyhole :size="19" /><div><strong>只读边界已启用</strong><p>Relora 没有发送、转发或标记已读的接口。浏览和同步不会修改 Telegram 状态。</p></div></div>
         </section>
 
         <section v-else-if="section === 'ai'" class="settings-section">
           <div class="settings-title"><div><h2>AI 与数据范围</h2><p>AI 默认关闭。启用前请确认消息将流向哪里。</p></div></div>
-          <div class="ai-master" :class="{ enabled: form.ai_enabled }"><span><Sparkles :size="22" /></span><div><strong>启用 Agent 与智能摘要</strong><p>{{ form.ai_enabled ? 'AI 功能已启用，只有当前问题所需的上下文会被处理。' : canEnableAi ? '配置已就绪；保存前由你手动开启 AI。' : 'Today 规则和聊天浏览不依赖 AI；Agent 需要启用 AI。' }}</p></div><label class="toggle" :title="canEnableAi ? '手动启用或关闭 AI' : '请先完成供应商配置'"><input :checked="form.ai_enabled" :disabled="!canEnableAi" type="checkbox" aria-label="启用 Agent 与智能摘要" @change="setAiEnabled"><i /></label></div>
+          <div class="ai-master" :class="{ enabled: form.ai_enabled }"><span><Sparkles :size="22" /></span><div><strong>启用 Agent</strong><p>{{ form.ai_enabled ? 'AI 功能已启用，只有当前问题所需的上下文会被处理。' : canEnableAi ? '配置已就绪；保存前由你手动开启 AI。' : '聊天浏览不依赖 AI；Agent 需要启用 AI。' }}</p></div><label class="toggle" :title="canEnableAi ? '手动启用或关闭 AI' : '请先完成供应商配置'"><input :checked="form.ai_enabled" :disabled="!canEnableAi" type="checkbox" aria-label="启用 Agent" @change="setAiEnabled"><i /></label></div>
           <div v-if="form.ai_provider === 'deepseek' && !canEnableAi" class="inline-alert"><KeyRound :size="17" /><span>{{ aiApiKey.trim() ? '请先保存并通过 DeepSeek 验证；验证成功后才能手动启用 AI。' : '配置有效的 DeepSeek API Key 后，才能手动启用 AI。' }}</span></div>
           <div class="settings-group">
             <label class="setting-field"><span><strong>Chat 模型供应商</strong><small>回答和摘要使用；选择远程供应商会把必要消息片段发往该服务</small></span><select v-model="form.ai_provider"><option value="disabled">不使用</option><option value="deepseek">DeepSeek API</option><option value="ollama">Ollama（本地）</option><option value="openai-compatible">OpenAI-compatible</option></select></label>

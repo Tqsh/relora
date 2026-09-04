@@ -24,7 +24,7 @@ from .database import Database, ensure_data_dirs
 from .events import EventBroker
 from .jobs import DurableJobRunner
 from .models import AppSetting
-from .services import AgentService, TelegramSyncService, TodayService
+from .services import AgentService, TelegramSyncService
 from .semantic import SemanticIndexService
 from .telegram import OfflineTelegramGateway, TelegramGateway, TelethonActor
 
@@ -73,13 +73,8 @@ def create_app(
         semantic,
         sync,
     )
-    today = TodayService(
-        database,
-        gateway,
-        chat_models,
-        semantic,
-        ai_enabled=False,
-    )
+    # Today is intentionally dormant. Keep it out of runtime state so startup,
+    # settings changes and requests cannot trigger its aggregation path.
     jobs = DurableJobRunner(database)
     jobs.register("semantic_rebuild_all", lambda _payload: semantic.rebuild_all())
 
@@ -124,7 +119,6 @@ def create_app(
         effective_ai_enabled = ai_enabled and chat_models.configured
         semantic.set_enabled(ai_enabled)
         agent.set_ai_enabled(effective_ai_enabled)
-        today.set_ai_enabled(effective_ai_enabled)
         await jobs.start()
         # Existing caches can be large and FastEmbed may need a cold model load. Keep
         # startup responsive and make the idempotent rebuild crash-recoverable instead
@@ -173,7 +167,6 @@ def create_app(
     app.state.chat_models = chat_models
     app.state.settings_update_lock = asyncio.Lock()
     app.state.agent = agent
-    app.state.today = today
     app.state.jobs = jobs
     app.state.sync_start_error = None
     app.add_middleware(

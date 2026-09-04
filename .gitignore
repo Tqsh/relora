@@ -16,6 +16,7 @@ node_modules/
 frontend/dist/
 frontend/coverage/
 *.tsbuildinfo
+logs/
 
 # Relora private runtime data
 .env
@@ -33,4 +34,3 @@ attachments/
 .vscode/
 .DS_Store
 Thumbs.db
-

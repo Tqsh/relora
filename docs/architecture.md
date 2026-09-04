@@ -16,7 +16,6 @@ FastAPI, one process and one worker
  │   ├─ persistent sessions and turns
  │   ├─ get_entity / get_msg native tools
  │   └─ durable trace and safe run logs
- ├─ TodayService
  └─ DurableJobRunner
             │
 SQLite WAL + FTS5 + optional sqlite-vec
@@ -35,7 +34,7 @@ Messages enter the local database from one of five sources:
 - `history_page`: a continuous page loaded while viewing or scrolling;
 - `server_search`: an isolated Telegram keyword-search result;
 - `ask_scan`: history fetched to answer a bounded question;
-- `today_window`: the bounded local-day window used by Today.
+- `today_window`: a legacy source retained for compatibility while Today is disabled.
 
 `history_segments` records only history proven to be continuously fetched by
 a cursor chain. A server-search hit never expands a segment. Telegram update
@@ -64,7 +63,7 @@ from a per-run sequence cursor after reconnect.
 
 The MVP gateway exposes no send, forward, archive, mute, reaction, deletion,
 membership, or read-ack method. Fetching history, running search, opening a
-chat, downloading an attachment, Today, and Agent must not alter Telegram read
+chat, downloading an attachment, and Agent must not alter Telegram read
 state.
 
 Future mutations must use a proposal/confirmation/executor boundary and must

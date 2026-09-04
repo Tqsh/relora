@@ -323,8 +323,6 @@ class CacheClearRequest(ApiModel):
 
 class UiSettingsPatch(ApiModel):
     theme: Literal["system", "light", "dark"] | None = None
-    today_include_muted: bool | None = None
-    today_include_archived: bool | None = None
     remote_search_limit: int | None = Field(default=None, ge=1, le=1000)
     max_scan_messages: int | None = Field(default=None, ge=1, le=50000)
     llm_batch_messages: int | None = Field(default=None, ge=1, le=100)
@@ -339,8 +337,6 @@ class UiSettingsPatch(ApiModel):
         "disabled", "fastembed", "ollama", "openai-compatible"
     ] | None = None
     embedding_model: str | None = Field(default=None, max_length=256)
-    today_sources: list[int] | None = None
-
     @field_validator("ai_api_key", mode="before")
     @classmethod
     def empty_api_key_is_omitted(cls, value):  # type: ignore[no-untyped-def]

@@ -14,7 +14,7 @@ const app = useAppStore()
 async function submit() {
   busy.value = true
   error.value = ''
-  try { await api.login(password.value); await app.bootstrap(); router.replace('/today') }
+  try { await api.login(password.value); await app.bootstrap(); router.replace('/chats') }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '密码不正确。' }
   finally { busy.value = false }
 }

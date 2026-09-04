@@ -22,9 +22,6 @@ vi.mock('@/api/client', () => ({ api: apiMock }))
 
 const baseSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   theme: 'system',
-  today_include_muted: false,
-  today_include_archived: false,
-  today_sources: [],
   remote_search_limit: 200,
   max_scan_messages: 5000,
   llm_batch_messages: 100,
@@ -65,7 +62,7 @@ describe('DeepSeek settings', () => {
     expect(model.value).toBe('deepseek-v4-flash')
     const key = screen.getByLabelText('DeepSeek API Key') as HTMLInputElement
     expect(key.type).toBe('password')
-    const toggle = screen.getByRole('checkbox', { name: '启用 Agent 与智能摘要' }) as HTMLInputElement
+    const toggle = screen.getByRole('checkbox', { name: '启用 Agent' }) as HTMLInputElement
     expect(toggle.disabled).toBe(true)
 
     await fireEvent.update(key, '  sk-test-secret  ')
@@ -134,7 +131,7 @@ describe('DeepSeek settings', () => {
     renderView()
 
     await fireEvent.click(screen.getByRole('button', { name: 'AI 与数据' }))
-    const toggle = await screen.findByRole('checkbox', { name: '启用 Agent 与智能摘要' }) as HTMLInputElement
+    const toggle = await screen.findByRole('checkbox', { name: '启用 Agent' }) as HTMLInputElement
     expect(toggle.checked).toBe(true)
     expect(toggle.disabled).toBe(false)
     await fireEvent.update(screen.getByRole('combobox', { name: 'DeepSeek 模型' }), 'deepseek-v4-pro')

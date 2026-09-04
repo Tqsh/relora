@@ -2385,6 +2385,8 @@ class AgentService:
 
 
 class TodayService:
+    """Dormant implementation retained for a future asynchronous redesign."""
+
     def __init__(
         self,
         database: Database,
